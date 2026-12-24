@@ -1,0 +1,2297 @@
+<# :
+@echo off
+set "NM_SELF=%~f0"
+set "NM_HOST="
+ver | find " 10." >nul && set "NM_HOST=conhost.exe"
+start "" %NM_HOST% powershell.exe -NoProfile -STA -WindowStyle Hidden -Command "iex ([IO.File]::ReadAllText($env:NM_SELF, [Text.Encoding]::UTF8))"
+exit /b
+#>
+
+# ===== NEON MONITOR 2.0: desktop widget =====
+$ErrorActionPreference = 'Stop'
+
+try {
+    Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, Microsoft.VisualBasic, System.Windows.Forms
+
+    $isNew = $false
+    try { $mutex = New-Object System.Threading.Mutex($true, 'NeonMonitorWidget', [ref]$isNew) } catch { $isNew = $false }
+    if (-not $isNew) {
+        [void][System.Windows.MessageBox]::Show('Виджет уже запущен (возможно, с правами администратора). Чтобы запустить заново, закройте его: правый клик по виджету, Закрыть.', 'Neon Monitor')
+        exit
+    }
+
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class NeonSys
+{
+    [DllImport("kernel32.dll")]
+    static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+
+    [DllImport("kernel32.dll")]
+    public static extern ulong GetTickCount64();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr FindWindow(string cls, string title);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+
+    [DllImport("user32.dll")]
+    static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+
+    [DllImport("user32.dll")]
+    static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    static extern int GetStyle(IntPtr hWnd, int index);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
+    static extern int SetStyle(IntPtr hWnd, int index, int value);
+
+    // The window that holds the desktop icons
+    static IntPtr DesktopHost()
+    {
+        IntPtr progman = FindWindow("Progman", null);
+        if (progman != IntPtr.Zero && FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero) return progman;
+        IntPtr w = IntPtr.Zero;
+        while ((w = FindWindowEx(IntPtr.Zero, w, "WorkerW", null)) != IntPtr.Zero)
+        {
+            if (FindWindowEx(w, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero) return w;
+        }
+        return progman;
+    }
+
+    // The window never takes focus and stays out of Alt+Tab
+    public static void Prepare(IntPtr hWnd)
+    {
+        int style = GetStyle(hWnd, -20);
+        SetStyle(hWnd, -20, style | 0x08000000 | 0x00000080);
+    }
+
+    // Puts the window right above the desktop and below every other window
+    public static void ToDesktopLevel(IntPtr hWnd)
+    {
+        const uint flags = 0x0001 | 0x0002 | 0x0010;
+        IntPtr host = DesktopHost();
+        if (host == IntPtr.Zero)
+        {
+            SetWindowPos(hWnd, new IntPtr(1), 0, 0, 0, 0, flags);
+            return;
+        }
+        IntPtr above = GetWindow(host, 3);
+        if (above == hWnd) return;
+        if (above != IntPtr.Zero && (GetStyle(above, -20) & 0x8) == 0)
+        {
+            SetWindowPos(hWnd, above, 0, 0, 0, 0, flags);
+            return;
+        }
+        // only topmost windows (the taskbar) are above the desktop
+        SetWindowPos(hWnd, new IntPtr(-1), 0, 0, 0, 0, flags);
+        SetWindowPos(hWnd, new IntPtr(-2), 0, 0, 0, 0, flags);
+    }
+
+    static long lastIdle, lastTotal;
+
+    public static int Cpu()
+    {
+        long idle, kernel, user;
+        if (!GetSystemTimes(out idle, out kernel, out user)) return 0;
+        long total = kernel + user;
+        long dt = total - lastTotal;
+        long di = idle - lastIdle;
+        lastTotal = total;
+        lastIdle = idle;
+        if (dt <= 0) return 0;
+        long p = (dt - di) * 100 / dt;
+        return p < 0 ? 0 : (p > 100 ? 100 : (int)p);
+    }
+}
+'@
+
+    # ----- Settings shared with NeonEditor.bat -----
+    $appDir       = [System.IO.Path]::GetDirectoryName($env:NM_SELF)
+    $editorFile   = Join-Path $appDir 'NeonEditor.bat'
+    $configDir    = Join-Path $env:APPDATA 'NeonMonitor'
+    $styleFile    = Join-Path $configDir 'style.ini'
+    $positionFile = Join-Path $configDir 'settings.txt'
+    $shutdownFile = Join-Path $configDir 'shutdown.txt'
+    $trafficFile  = Join-Path $configDir 'traffic.txt'
+    $devicesFile  = Join-Path $configDir 'devices.json'
+    $toolsFile    = Join-Path $appDir 'NeonTools.bat'
+    $shortcutFile = Join-Path ([Environment]::GetFolderPath('Startup')) 'NeonMonitor.lnk'
+@@include shared/settings-block.ps1@@
+        return $list.ToArray()
+    }
+
+    function Get-Stamp {
+        if (Test-Path -LiteralPath $styleFile) { return [System.IO.File]::GetLastWriteTimeUtc($styleFile).Ticks }
+        return 0
+    }
+
+    # ----- Static information about the computer (read once) -----
+    function Get-Wmi([string]$class) {
+        try { Get-WmiObject -Class $class | Where-Object { $_ } } catch {}
+    }
+
+    function Format-Name([string]$text) {
+        return ($text -replace '\((R|TM)\)', '' -replace '\bCPU\b', '' -replace '\s+', ' ').Trim()
+    }
+
+    $info = New-Object System.Collections.ArrayList
+    function Add-Info([string]$label, [string]$value) {
+        if ($value) { [void]$info.Add(@($label, $value)) }
+    }
+
+    Add-Info 'Компьютер' $env:COMPUTERNAME
+    Add-Info 'Пользователь' $env:USERNAME
+
+    $os = @(Get-Wmi 'Win32_OperatingSystem')[0]
+    if ($os) { Add-Info 'Система' ((Format-Name ($os.Caption -replace '(Microsoft|Майкрософт) ', '')) + ' ' + $os.OSArchitecture) }
+
+    $chip = @(Get-Wmi 'Win32_Processor')[0]
+    if ($chip) {
+        Add-Info 'Процессор' (Format-Name $chip.Name)
+        Add-Info 'Ядра / потоки' ('{0} / {1} · {2:N1} ГГц' -f $chip.NumberOfCores, $chip.NumberOfLogicalProcessors, ($chip.MaxClockSpeed / 1000))
+    }
+
+    $gpuName = ''
+    foreach ($gpu in @(Get-Wmi 'Win32_VideoController')) {
+        Add-Info 'Видеокарта' (Format-Name $gpu.Name)
+        if (-not $gpuName -and $gpu.Name -notmatch 'Basic|Remote|Virtual') { $gpuName = Format-Name $gpu.Name }
+        if ($gpu.CurrentHorizontalResolution) {
+            Add-Info 'Экран' ('{0} × {1}, {2} Гц' -f $gpu.CurrentHorizontalResolution, $gpu.CurrentVerticalResolution, $gpu.CurrentRefreshRate)
+        }
+    }
+
+    $board = @(Get-Wmi 'Win32_BaseBoard')[0]
+    if ($board) { Add-Info 'Плата' (('{0} {1}' -f $board.Manufacturer, $board.Product).Trim()) }
+
+    $sizes = @()
+    $speed = 0
+    foreach ($module in @(Get-Wmi 'Win32_PhysicalMemory')) {
+        $sizes += ('{0:N0} ГБ' -f ($module.Capacity / 1GB))
+        if ($module.Speed) { $speed = $module.Speed }
+    }
+    if ($sizes.Count -gt 0) {
+        $text = $sizes -join ' + '
+        if ($speed) { $text += (', {0} МГц' -f $speed) }
+        Add-Info 'Планки памяти' $text
+    }
+
+    foreach ($drive in @(Get-Wmi 'Win32_DiskDrive')) {
+        if ($drive.Size) { Add-Info 'Накопитель' ('{0} ({1:N0} ГБ)' -f $drive.Model, ($drive.Size / 1GB)) }
+    }
+
+    # ----- Window -----
+    [xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Neon Monitor" SizeToContent="WidthAndHeight" ShowActivated="False"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        ResizeMode="NoResize" ShowInTaskbar="False" FontFamily="Consolas" FontSize="12">
+  <Grid x:Name="Root" Width="260">
+    <Border x:Name="Back" Margin="10" CornerRadius="14" BorderThickness="1"/>
+    <StackPanel Margin="25,22,25,13">
+      <Grid x:Name="Header" Margin="0,0,0,10">
+        <TextBlock x:Name="TitleText" FontWeight="Bold" MaxWidth="145" HorizontalAlignment="Left" TextTrimming="CharacterEllipsis"/>
+        <TextBlock x:Name="Clock" Foreground="#8A96B8" HorizontalAlignment="Right"/>
+      </Grid>
+      <TextBlock x:Name="Banner" Foreground="#FF3B5C" FontWeight="Bold" TextWrapping="Wrap" Margin="0,0,0,8" Visibility="Collapsed"/>
+      <TextBlock x:Name="Countdown" Foreground="#FFB347" TextWrapping="Wrap" Margin="0,0,0,8" Visibility="Collapsed"/>
+      <TextBlock x:Name="Reminder" Foreground="#7DD3FC" TextWrapping="Wrap" Margin="0,0,0,8" Visibility="Collapsed" Background="Transparent"/>
+      <TextBlock x:Name="NetStatus" Foreground="#5EEAD4" TextWrapping="Wrap" Margin="0,0,0,8" Visibility="Collapsed"/>
+      <TextBlock x:Name="Strip" Visibility="Collapsed" TextTrimming="CharacterEllipsis"/>
+      <StackPanel x:Name="Blocks"/>
+    </StackPanel>
+  </Grid>
+</Window>
+'@
+
+    $window    = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+    $root      = $window.FindName('Root')
+    $back      = $window.FindName('Back')
+    $titleText = $window.FindName('TitleText')
+    $clock     = $window.FindName('Clock')
+    $blocks    = $window.FindName('Blocks')
+    $header    = $window.FindName('Header')
+    $banner    = $window.FindName('Banner')
+    $countdown = $window.FindName('Countdown')
+    $reminder  = $window.FindName('Reminder')
+    $netStatus = $window.FindName('NetStatus')
+    $strip     = $window.FindName('Strip')
+
+    $themes = @{
+        neon   = @{ accent = '#00F0FF'; cpu = '#00F0FF'; ram = '#FF2BD6'; gpu = '#FFE14D'; disk = '#A66BFF'; net = '#39FF88' }
+        matrix = @{ accent = '#39FF14'; cpu = '#39FF14'; ram = '#00C853'; gpu = '#C6FF00'; disk = '#B2FF59'; net = '#69F0AE' }
+        sunset = @{ accent = '#FF7A18'; cpu = '#FFB347'; ram = '#FF4E88'; gpu = '#FF9E80'; disk = '#C471ED'; net = '#FFD166' }
+        ice    = @{ accent = '#7DD3FC'; cpu = '#7DD3FC'; ram = '#A5B4FC'; gpu = '#C4B5FD'; disk = '#E0F2FE'; net = '#99F6E4' }
+    }
+
+    $barWidth  = 210
+    $converter = New-Object System.Windows.Media.BrushConverter
+    $computer  = New-Object Microsoft.VisualBasic.Devices.ComputerInfo
+    $history   = New-Object System.Collections.ArrayList
+    $netPrev   = @{}
+    $netWatch  = [System.Diagnostics.Stopwatch]::StartNew()
+    $ui        = @{}
+    $state     = @{ Tick = 0; Cpu = 0; Ram = 0; Down = 0; Up = 0; Style = $null; Theme = $null; Stamp = 0
+                    Cfg = $null; Compact = $false; NeedProbe = $false; WantPing = $false; Hwnd = [IntPtr]::Zero; FreeGb = -1; FreeName = ''
+                    Hold = @{ cpu = 0; ram = 0; gpu = 0 }; Active = @{}; WasActive = $false; Blink = $false
+                    SoundTick = 0; ShutdownAt = $null
+                    WantExtra = ''; WantNetq = $false; TrafficDay = ''; TrafficDown = [double]0; TrafficUp = [double]0
+                    Reminders = (New-Object System.Collections.ArrayList); AlarmText = ''; AlarmAt = $null; AlarmSound = 0; AlarmNext = 0; Blink2 = $false }
+
+    function Get-Brush([string]$color) { $converter.ConvertFromString($color) }
+
+    function New-Text([string]$text, [string]$color) {
+        $block = New-Object System.Windows.Controls.TextBlock
+        $block.Text = $text
+        $block.Foreground = Get-Brush $color
+        return $block
+    }
+
+    function New-Row([string]$name, [string]$color, [int]$limit) {
+        $brush = Get-Brush $color
+        $panel = New-Object System.Windows.Controls.StackPanel
+
+        $head = New-Object System.Windows.Controls.Grid
+        $label = New-Text $name $color
+        $value = New-Text '' '#D7E0FF'
+        $value.HorizontalAlignment = 'Right'
+        [void]$head.Children.Add($label)
+        [void]$head.Children.Add($value)
+
+        $bar = New-Object System.Windows.Controls.Grid
+        $bar.Height = 6
+        $bar.Width = $barWidth
+        $bar.Margin = New-Object System.Windows.Thickness(0, 3, 0, 0)
+        $track = New-Object System.Windows.Controls.Border
+        $track.Background = Get-Brush '#26FFFFFF'
+        $track.CornerRadius = New-Object System.Windows.CornerRadius(3)
+        $fill = New-Object System.Windows.Controls.Border
+        $fill.Background = $brush
+        $fill.CornerRadius = New-Object System.Windows.CornerRadius(3)
+        $fill.HorizontalAlignment = 'Left'
+        $fill.Width = 0
+        [void]$bar.Children.Add($track)
+        [void]$bar.Children.Add($fill)
+
+        [void]$panel.Children.Add($head)
+        [void]$panel.Children.Add($bar)
+        return @{ Panel = $panel; Value = $value; Fill = $fill; Brush = $brush; Limit = $limit }
+    }
+
+    function Set-Row($row, [double]$percent, [string]$text) {
+        $percent = [Math]::Max([double]0, [Math]::Min([double]100, $percent))
+        $row.Value.Text = $text
+        $row.Fill.Width = $barWidth * $percent / 100
+        if ($percent -ge $row.Limit) { $row.Fill.Background = Get-Brush '#FF3B5C' }
+        else { $row.Fill.Background = $row.Brush }
+    }
+
+    # A line with a grey caption on the left and a value on the right
+    function New-Pair([string]$label, [double]$maxWidth) {
+        $grid = New-Object System.Windows.Controls.Grid
+        $left = New-Text $label '#8A96B8'
+        $left.HorizontalAlignment = 'Left'
+        if ($maxWidth -gt 0) {
+            $left.MaxWidth = $maxWidth
+            $left.TextTrimming = 'CharacterEllipsis'
+        }
+        $right = New-Text '' '#D7E0FF'
+        $right.HorizontalAlignment = 'Right'
+        [void]$grid.Children.Add($left)
+        [void]$grid.Children.Add($right)
+        return @{ Grid = $grid; Left = $left; Right = $right }
+    }
+
+    function New-Block([string]$key, $theme) {
+        $box = New-Object System.Windows.Controls.StackPanel
+        $box.Margin = New-Object System.Windows.Thickness(0, 0, 0, 9)
+        switch ($key) {
+            'cpu' {
+                $ui.cpu = New-Row 'CPU' $theme.cpu 85
+                $ui.cpu.Panel.ToolTip = 'Загрузка · частота · температура процессора. Точную температуру показывает только LibreHardwareMonitor (значок ~ означает грубую оценку).'
+                [void]$box.Children.Add($ui.cpu.Panel)
+            }
+            'cores' {
+                [void]$box.Children.Add((New-Text 'Потоки процессора' $theme.cpu))
+                $count = [Math]::Max(1, [Math]::Min(64, [Environment]::ProcessorCount))
+                $gap = 2
+                $barW = [Math]::Max([double]2, [Math]::Floor(($barWidth - ($count - 1) * $gap) / $count))
+                $holder = New-Object System.Windows.Controls.StackPanel
+                $holder.Orientation = 'Horizontal'
+                $holder.Margin = New-Object System.Windows.Thickness(0, 4, 0, 0)
+                $holder.ToolTip = 'Каждый столбик - один поток процессора. Красный: загрузка от 90%.'
+                $ui.cores = @()
+                for ($i = 0; $i -lt $count; $i++) {
+                    $cell = New-Object System.Windows.Controls.Grid
+                    $cell.Width = $barW
+                    $cell.Height = 34
+                    if ($i -lt ($count - 1)) { $cell.Margin = New-Object System.Windows.Thickness(0, 0, $gap, 0) }
+                    $trackBar = New-Object System.Windows.Controls.Border
+                    $trackBar.Background = Get-Brush '#26FFFFFF'
+                    $fillBar = New-Object System.Windows.Controls.Border
+                    $fillBar.Background = Get-Brush $theme.cpu
+                    $fillBar.VerticalAlignment = 'Bottom'
+                    $fillBar.Height = 0
+                    [void]$cell.Children.Add($trackBar)
+                    [void]$cell.Children.Add($fillBar)
+                    [void]$holder.Children.Add($cell)
+                    $ui.cores += $fillBar
+                }
+                $ui.coresBrush = Get-Brush $theme.cpu
+                $ui.coresHot = Get-Brush '#FF3B5C'
+                $ui.coresNote = New-Text '' '#8A96B8'
+                $ui.coresNote.Margin = New-Object System.Windows.Thickness(0, 3, 0, 0)
+                [void]$box.Children.Add($holder)
+                [void]$box.Children.Add($ui.coresNote)
+            }
+            'graph' {
+                [void]$box.Children.Add((New-Text 'CPU за минуту' $theme.cpu))
+                $canvas = New-Object System.Windows.Controls.Canvas
+                $canvas.Width = $barWidth
+                $canvas.Height = 36
+                $canvas.Margin = New-Object System.Windows.Thickness(0, 3, 0, 0)
+                $canvas.Background = Get-Brush '#14FFFFFF'
+                $line = New-Object System.Windows.Shapes.Polyline
+                $line.Stroke = Get-Brush $theme.cpu
+                $line.StrokeThickness = 1.5
+                [void]$canvas.Children.Add($line)
+                [void]$box.Children.Add($canvas)
+                $ui.graph = $line
+            }
+            'ram' {
+                $ui.ram = New-Row 'RAM' $theme.ram 85
+                [void]$box.Children.Add($ui.ram.Panel)
+            }
+            'gpu' {
+                $ui.gpuName = New-Text $gpuName '#8A96B8'
+                $ui.gpuName.TextTrimming = 'CharacterEllipsis'
+                $ui.gpuLoad = New-Row 'GPU' $theme.gpu 90
+                $ui.gpuTemp = New-Row 'Температура' $theme.gpu 80
+                $ui.gpuMem = New-Row 'VRAM' $theme.gpu 90
+                $ui.gpu = $ui.gpuLoad   # the key that Update and NeedProbe look for
+                $ui.gpuLoad.Panel.Margin = New-Object System.Windows.Thickness(0, 3, 0, 0)
+                $ui.gpuTemp.Panel.Margin = New-Object System.Windows.Thickness(0, 6, 0, 0)
+                $ui.gpuMem.Panel.Margin = New-Object System.Windows.Thickness(0, 6, 0, 0)
+                $ui.gpuTemp.Panel.ToolTip = 'Температуру видеокарты NVIDIA программа читает сама. Для AMD и Intel запустите LibreHardwareMonitor.'
+                [void]$box.Children.Add($ui.gpuName)
+                [void]$box.Children.Add($ui.gpuLoad.Panel)
+                [void]$box.Children.Add($ui.gpuTemp.Panel)
+                [void]$box.Children.Add($ui.gpuMem.Panel)
+            }
+            'disks' {
+                $box.Margin = New-Object System.Windows.Thickness(0, 0, 0, 3)
+                $ui.disks = $box
+            }
+            'diskio' {
+                $ui.dio = New-Row 'Нагрузка диска' $theme.disk 90
+                $ui.dioRead = New-Pair 'чтение' 0
+                $ui.dioWrite = New-Pair 'запись' 0
+                $ui.dio.Panel.ToolTip = 'Насколько занят накопитель и с какой скоростью идут чтение и запись (все диски вместе).'
+                [void]$box.Children.Add($ui.dio.Panel)
+                [void]$box.Children.Add($ui.dioRead.Grid)
+                [void]$box.Children.Add($ui.dioWrite.Grid)
+            }
+            'dhealth' {
+                [void]$box.Children.Add((New-Text 'Здоровье дисков' $theme.accent))
+                $ui.dhList = New-Object System.Windows.Controls.StackPanel
+                $ui.dhShown = -1
+                $ui.dhList.ToolTip = 'Состояние накопителей (S.M.A.R.T.), температура, износ и свободное место. Проверка раз в 5 минут. Подробности: меню, Диагностика ПК, Здоровье дисков.'
+                [void]$box.Children.Add($ui.dhList)
+            }
+            'net' {
+                $ui.net = New-Text '' $theme.net
+                $ui.traffic = New-Text '' '#8A96B8'
+                $ui.traffic.TextTrimming = 'CharacterEllipsis'
+                $ui.traffic.ToolTip = 'Сколько данных прошло за сегодня. Считается, пока работает виджет.'
+                $ui.ip = New-Text '' '#8A96B8'
+                [void]$box.Children.Add($ui.net)
+                [void]$box.Children.Add($ui.traffic)
+                [void]$box.Children.Add($ui.ip)
+            }
+            'ping' {
+                $ui.ping = New-Row 'Пинг' $theme.net 50
+                $ui.pingNote = New-Text '' '#8A96B8'
+                $ui.ping.Panel.ToolTip = 'Задержка до интернета (1.1.1.1, запасной 77.88.8.8). Полоса краснеет от 100 мс.'
+                [void]$box.Children.Add($ui.ping.Panel)
+                [void]$box.Children.Add($ui.pingNote)
+            }
+            'netq' {
+                [void]$box.Children.Add((New-Text 'Качество связи' $theme.accent))
+                $ui.nqGw = New-Row 'Роутер' $theme.net 50
+                $ui.nqNet = New-Row 'Интернет' $theme.net 50
+                $ui.nqGw.Panel.ToolTip = 'Задержка до вашего роутера. Если она большая, дело в Wi-Fi или кабеле, а не в провайдере. Полоса краснеет от 25 мс.'
+                $ui.nqNet.Panel.ToolTip = 'Задержка до интернета (1.1.1.1, запасной 77.88.8.8). Полоса краснеет от 100 мс.'
+                $ui.nqLink = New-Text '' '#8A96B8'
+                $ui.nqExtra = New-Text '' '#8A96B8'
+                $ui.nqVerdict = New-Text '' '#8A96B8'
+                foreach ($note in @($ui.nqLink, $ui.nqExtra, $ui.nqVerdict)) { $note.TextWrapping = 'Wrap' }
+                $ui.nqVerdict.ToolTip = 'Подсказка по результатам проверок. Подробный разбор: меню «Интернет» → «Диагностика».'
+                [void]$box.Children.Add($ui.nqGw.Panel)
+                [void]$box.Children.Add($ui.nqNet.Panel)
+                [void]$box.Children.Add($ui.nqLink)
+                [void]$box.Children.Add($ui.nqExtra)
+                [void]$box.Children.Add($ui.nqVerdict)
+            }
+            'top' {
+                [void]$box.Children.Add((New-Text 'Топ по памяти' $theme.accent))
+                $ui.top = @()
+                for ($i = 0; $i -lt 5; $i++) {
+                    $grid = New-Object System.Windows.Controls.Grid
+                    $left = New-Text '' '#8A96B8'
+                    $left.HorizontalAlignment = 'Left'
+                    $left.MaxWidth = 140
+                    $left.TextTrimming = 'CharacterEllipsis'
+                    $right = New-Text '' '#D7E0FF'
+                    $right.HorizontalAlignment = 'Right'
+                    [void]$grid.Children.Add($left)
+                    [void]$grid.Children.Add($right)
+                    [void]$box.Children.Add($grid)
+                    $ui.top += @{ Left = $left; Right = $right }
+                }
+            }
+            'topcpu' {
+                [void]$box.Children.Add((New-Text 'Топ по процессору' $theme.accent))
+                $ui.topcpu = @()
+                for ($i = 0; $i -lt 5; $i++) {
+                    $pair = New-Pair '' 140
+                    [void]$box.Children.Add($pair.Grid)
+                    $ui.topcpu += $pair
+                }
+            }
+            'info' {
+                [void]$box.Children.Add((New-Text 'О компьютере' $theme.accent))
+                foreach ($item in $info) {
+                    $paragraph = New-Object System.Windows.Controls.TextBlock
+                    $paragraph.TextWrapping = 'Wrap'
+                    $paragraph.Margin = New-Object System.Windows.Thickness(0, 2, 0, 0)
+                    $label = New-Object System.Windows.Documents.Run(($item[0] + ': '))
+                    $label.Foreground = Get-Brush '#8A96B8'
+                    $value = New-Object System.Windows.Documents.Run([string]$item[1])
+                    $value.Foreground = Get-Brush '#D7E0FF'
+                    $paragraph.Inlines.Add($label)
+                    $paragraph.Inlines.Add($value)
+                    [void]$box.Children.Add($paragraph)
+                }
+            }
+            'uptime' {
+                $ui.uptime = New-Text '' '#8A96B8'
+                $ui.uptime.TextWrapping = 'Wrap'
+                [void]$box.Children.Add($ui.uptime)
+            }
+        }
+        return $box
+    }
+
+    # ----- Live data -----
+    function Format-Speed([double]$bytes) {
+        if ($bytes -ge 1MB) { return ('{0:N1} МБ/с' -f ($bytes / 1MB)) }
+        return ('{0:N0} КБ/с' -f ($bytes / 1KB))
+    }
+
+    # Max across adapters, so VPN traffic is not counted twice
+    function Read-Sensors {
+        $state.Cpu = [NeonSys]::Cpu()
+        $totalMem = [double]$computer.TotalPhysicalMemory
+        if ($totalMem -gt 0) { $state.Ram = 100 * ($totalMem - [double]$computer.AvailablePhysicalMemory) / $totalMem }
+        [void]$history.Add($state.Cpu)
+        while ($history.Count -gt 60) { $history.RemoveAt(0) }
+
+        $seconds = [Math]::Max([double]0.1, $netWatch.Elapsed.TotalSeconds)
+        $netWatch.Reset()
+        $netWatch.Start()
+        $down = [double]0
+        $up = [double]0
+        foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            try {
+                if ($nic.OperationalStatus -eq 'Up' -and $nic.NetworkInterfaceType -ne 'Loopback' -and $nic.NetworkInterfaceType -ne 'Tunnel') {
+                    $stats = $nic.GetIPv4Statistics()
+                    $old = $netPrev[$nic.Id]
+                    if ($old) {
+                        $down = [Math]::Max($down, [double]($stats.BytesReceived - $old[0]))
+                        $up = [Math]::Max($up, [double]($stats.BytesSent - $old[1]))
+                    }
+                    $netPrev[$nic.Id] = @($stats.BytesReceived, $stats.BytesSent)
+                }
+            } catch {}
+        }
+        $state.Down = $down / $seconds
+        $state.Up = $up / $seconds
+        $state.TrafficDown = [double]$state.TrafficDown + $down
+        $state.TrafficUp = [double]$state.TrafficUp + $up
+    }
+
+    function Format-Bytes([double]$bytes) {
+        if ($bytes -ge 1GB) { return ('{0:N1} ГБ' -f ($bytes / 1GB)) }
+        return ('{0:N0} МБ' -f ($bytes / 1MB))
+    }
+
+    # Traffic for today: kept in traffic.txt, starts from zero on a new day
+    function Load-Traffic {
+        $state.TrafficDay = (Get-Date).ToString('yyyy-MM-dd')
+        try {
+            if (Test-Path -LiteralPath $trafficFile) {
+                $parts = ([string](Get-Content -LiteralPath $trafficFile | Select-Object -First 1)).Split(';')
+                if ($parts.Length -ge 3 -and $parts[0] -eq $state.TrafficDay) {
+                    $state.TrafficDown = [double]$parts[1]
+                    $state.TrafficUp = [double]$parts[2]
+                }
+            }
+        } catch { Write-Log 'traffic' $_.Exception.Message 0 }
+    }
+
+    function Save-Traffic {
+        try {
+            if (-not (Test-Path -LiteralPath $configDir)) { [void](New-Item -ItemType Directory -Path $configDir) }
+            Set-Content -LiteralPath $trafficFile -Value ('{0};{1:0};{2:0}' -f $state.TrafficDay, $state.TrafficDown, $state.TrafficUp)
+        } catch {}
+    }
+
+    function Update-Traffic {
+        $today = (Get-Date).ToString('yyyy-MM-dd')
+        if ($state.TrafficDay -ne $today) {
+            $state.TrafficDay = $today
+            $state.TrafficDown = [double]0
+            $state.TrafficUp = [double]0
+            Save-Traffic
+        } elseif ($state.Tick % 30 -eq 0) {
+            Save-Traffic
+        }
+    }
+
+    function Get-LocalIp {
+        foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            try {
+                if ($nic.OperationalStatus -eq 'Up') {
+                    $props = $nic.GetIPProperties()
+                    if ($props.GatewayAddresses.Count -gt 0) {
+                        foreach ($address in $props.UnicastAddresses) {
+                            if ($address.Address.AddressFamily -eq 'InterNetwork') { return $address.Address.ToString() }
+                        }
+                    }
+                }
+            } catch {}
+        }
+        return 'нет сети'
+    }
+
+    function Update-Disks {
+        $ui.disks.Children.Clear()
+        foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
+            try {
+                if ($drive.DriveType -eq 'Fixed' -and $drive.IsReady -and $drive.TotalSize -gt 0) {
+                    $row = New-Row $drive.Name.Substring(0, 2) $state.Theme.disk 90
+                    $row.Panel.Margin = New-Object System.Windows.Thickness(0, 0, 0, 6)
+                    $used = 100 - (100.0 * $drive.TotalFreeSpace / $drive.TotalSize)
+                    Set-Row $row $used ('своб. {0:N0} ГБ · {1:N0}%' -f ($drive.TotalFreeSpace / 1GB), $used)
+                    [void]$ui.disks.Children.Add($row.Panel)
+                }
+            } catch {}
+        }
+    }
+
+    function Update-Top {
+        $sum = @{}
+        foreach ($process in [System.Diagnostics.Process]::GetProcesses()) {
+            try { $sum[$process.ProcessName] = [long]$sum[$process.ProcessName] + $process.WorkingSet64 } catch {}
+            $process.Dispose()
+        }
+        $list = @($sum.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First 5)
+        for ($i = 0; $i -lt $list.Length; $i++) {
+            $bytes = [double]$list[$i].Value
+            $ui.top[$i].Left.Text = [string]$list[$i].Key
+            if ($bytes -ge 1GB) { $ui.top[$i].Right.Text = '{0:N1} ГБ' -f ($bytes / 1GB) }
+            else { $ui.top[$i].Right.Text = '{0:N0} МБ' -f ($bytes / 1MB) }
+        }
+    }
+
+    # ----- Video card: polled in the background, so the widget never freezes -----
+    $gpuScript = {
+        $ErrorActionPreference = 'SilentlyContinue'
+        $r = New-Object PSObject -Property @{ Name = ''; Load = -1; Temp = -1; MemUsed = -1; MemTotal = -1; CpuTemp = -1; CpuApprox = $false; PingMs = -1; PingLoss = 0; PingCount = 0; PingHost = ''
+                                         CpuMhz = -1; DiskRead = -1; DiskWrite = -1; DiskBusy = -1; Cores = ''; TopCpu = ''
+                                         GwMs = -1; GwLoss = 0; GwCount = 0; GwHost = ''; Jitter = -1; DnsMs = -1; DnsHost = ''; NetKind = ''; NetSpeed = 0
+                                         WifiSignal = -1; WifiChannel = 0; WifiRate = 0; WifiRadio = '' }
+
+        function ToNum([string]$text) {
+            $v = 0.0
+            $ok = [double]::TryParse($text.Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$v)
+            if ($ok) { return $v }
+            return -1
+        }
+
+        # 1) NVIDIA: nvidia-smi is installed together with the driver
+        $smi = $null
+        foreach ($path in @(($env:SystemRoot + '\System32\nvidia-smi.exe'), ($env:ProgramFiles + '\NVIDIA Corporation\NVSMI\nvidia-smi.exe'))) {
+            if (-not $smi -and (Test-Path -LiteralPath $path)) { $smi = $path }
+        }
+        # some driver packages keep it only in the driver store: looked up once, the result is remembered
+        if (-not $smi -and -not $global:NeonSmiTried) {
+            $global:NeonSmiTried = $true
+            try {
+                $hit = Get-ChildItem -Path ($env:SystemRoot + '\System32\DriverStore\FileRepository\nv_dispi*') -Filter 'nvidia-smi.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($hit) { $global:NeonSmiPath = [string]$hit.FullName }
+            } catch {}
+        }
+        if (-not $smi -and $global:NeonSmiPath) { $smi = $global:NeonSmiPath }
+        if ($smi) {
+            try {
+                $line = & $smi '--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total' '--format=csv,noheader,nounits' 2>$null | Select-Object -First 1
+                if ($line) {
+                    $p = ([string]$line).Split(',')
+                    if ($p.Length -ge 5) {
+                        $r.Name = $p[0].Trim()
+                        $r.Temp = ToNum $p[1]
+                        $r.Load = ToNum $p[2]
+                        $r.MemUsed = ToNum $p[3]
+                        $r.MemTotal = ToNum $p[4]
+                    }
+                }
+            } catch {}
+        }
+
+        # 2) Any video card on Windows 10 and newer: load from the system counters
+        if ($r.Load -lt 0) {
+            try {
+                $sum = @{}
+                foreach ($item in @(Get-WmiObject -Class Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine)) {
+                    $key = [string]$item.Name -replace '^pid_\d+_', ''
+                    $sum[$key] = [double]$sum[$key] + [double]$item.UtilizationPercentage
+                }
+                $best = -1.0
+                foreach ($value in $sum.Values) {
+                    if ($value -gt $best) { $best = $value }
+                }
+                if ($best -ge 0) { $r.Load = [Math]::Min([double]100, $best) }
+            } catch {}
+        }
+
+        # 3) LibreHardwareMonitor or OpenHardwareMonitor, if running: exact CPU temperature and AMD/Intel video card data
+        $now = Get-Date
+        if ($global:NeonNsAt -eq $null -or ($now - $global:NeonNsAt).TotalSeconds -gt 30) {
+            $global:NeonNsAt = $now
+            $global:NeonNs = @()
+            foreach ($ns in @('root\LibreHardwareMonitor', 'root\OpenHardwareMonitor')) {
+                try {
+                    $first = Get-WmiObject -Namespace $ns -Class Sensor -ErrorAction Stop | Select-Object -First 1
+                    if ($first) { $global:NeonNs += $ns }
+                } catch {}
+            }
+        }
+        $package = -1.0
+        $hottest = -1.0
+        foreach ($ns in @($global:NeonNs)) {
+            try {
+                foreach ($sensor in @(Get-WmiObject -Namespace $ns -Class Sensor)) {
+                    if ($sensor.Value -eq $null) { continue }
+                    $id = [string]$sensor.Identifier
+                    $label = [string]$sensor.Name
+                    if ($id -like '*gpu*') {
+                        if ($sensor.SensorType -eq 'Temperature' -and $r.Temp -lt 0) { $r.Temp = [double]$sensor.Value }
+                        if ($sensor.SensorType -eq 'Load' -and $label -eq 'GPU Core' -and $r.Load -lt 0) { $r.Load = [double]$sensor.Value }
+                    } elseif ($id -like '*cpu*' -and $sensor.SensorType -eq 'Temperature' -and $label -notmatch 'Distance|TjMax') {
+                        $degrees = [double]$sensor.Value
+                        if ($label -eq 'CPU Package') { $package = $degrees }
+                        if ($degrees -gt $hottest) { $hottest = $degrees }
+                    }
+                }
+            } catch {}
+        }
+        if ($package -gt 0) { $r.CpuTemp = $package } elseif ($hottest -gt 0) { $r.CpuTemp = $hottest }
+
+        # 3b) Still nothing: LibreHardwareMonitor with its "Remote web server" switched on (http://127.0.0.1:8085/data.json)
+        function Read-LhmNode($node, [bool]$inCpu, $found) {
+            if ($node -eq $null) { return }
+            $here = $inCpu
+            if ([string]$node.ImageURL -like '*cpu*') { $here = $true }
+            $text = [string]$node.Text
+            $hit = [regex]::Match([string]$node.Value, '^\s*(-?\d+(?:[.,]\d+)?)\s*\S{0,2}C\s*$')
+            if ($hit.Success -and $text -notmatch 'Distance|TjMax|Limit') {
+                $degrees = ToNum (([string]$hit.Groups[1].Value) -replace ',', '.')
+                if ($degrees -gt 0 -and $degrees -lt 120) {
+                    if ($here) {
+                        if ($text -match 'Package|Tctl|Tdie') { if ($degrees -gt $found.Pkg) { $found.Pkg = $degrees } }
+                        elseif ($degrees -gt $found.Hot) { $found.Hot = $degrees }
+                    } elseif ($text -match '^CPU') {
+                        if ($degrees -gt $found.Board) { $found.Board = $degrees }
+                    }
+                }
+            }
+            foreach ($child in @($node.Children)) { Read-LhmNode $child $here $found }
+        }
+        if ($r.CpuTemp -lt 0 -and ($global:NeonWebOk -or $global:NeonWebAt -eq $null -or ($now - $global:NeonWebAt).TotalSeconds -gt 30)) {
+            $global:NeonWebAt = $now
+            $global:NeonWebOk = $false
+            try {
+                $request = [System.Net.HttpWebRequest]::Create('http://127.0.0.1:8085/data.json')
+                $request.Timeout = 1000
+                $request.ReadWriteTimeout = 1000
+                $request.Proxy = $null
+                $response = $request.GetResponse()
+                $body = ''
+                try {
+                    $reader = New-Object System.IO.StreamReader($response.GetResponseStream(), [System.Text.Encoding]::UTF8)
+                    $body = $reader.ReadToEnd()
+                    $reader.Close()
+                } finally { $response.Close() }
+                if ($body.Length -gt 2 -and $body.Length -lt 1500000) {
+                    $tree = $body | ConvertFrom-Json
+                    $found = @{ Pkg = -1.0; Hot = -1.0; Board = -1.0 }
+                    Read-LhmNode $tree $false $found
+                    if ($found.Pkg -gt 0) { $r.CpuTemp = $found.Pkg }
+                    elseif ($found.Hot -gt 0) { $r.CpuTemp = $found.Hot }
+                    elseif ($found.Board -gt 0) { $r.CpuTemp = $found.Board }
+                    if ($r.CpuTemp -gt 0) { $global:NeonWebOk = $true }
+                }
+            } catch {}
+        }
+
+        # 4) No hardware monitor: a rough CPU temperature from the Windows thermal zones (Windows 8 and newer)
+        if ($r.CpuTemp -lt 0) {
+            try {
+                $best = -1.0
+                foreach ($zone in @(Get-WmiObject -Class Win32_PerfFormattedData_Counters_ThermalZoneInformation)) {
+                    $celsius = [double]$zone.Temperature - 273.15
+                    if ($celsius -gt 10 -and $celsius -lt 120 -and $celsius -gt $best) { $best = $celsius }
+                }
+                if ($best -gt 0) {
+                    $r.CpuTemp = $best
+                    $r.CpuApprox = $true
+                }
+            } catch {}
+        }
+
+        # 5) Ping and packet loss over the last 20 checks (only when the "Пинг" block is shown)
+        if ($NeonWantPing) {
+            if ($global:NeonPingHist -eq $null) {
+                $global:NeonPingHist = New-Object System.Collections.ArrayList
+                $global:NeonPingHost = '1.1.1.1'
+            }
+            $pingMs = -1.0
+            foreach ($target in @('1.1.1.1', '77.88.8.8')) {
+                try {
+                    $pinger = New-Object System.Net.NetworkInformation.Ping
+                    $reply = $pinger.Send($target, 1000)
+                    if ($reply.Status -eq 'Success') {
+                        $pingMs = [double]$reply.RoundtripTime
+                        $global:NeonPingHost = $target
+                        break
+                    }
+                } catch {}
+            }
+            [void]$global:NeonPingHist.Add($pingMs)
+            while ($global:NeonPingHist.Count -gt 20) { $global:NeonPingHist.RemoveAt(0) }
+            $lost = @($global:NeonPingHist | Where-Object { $_ -lt 0 }).Count
+            $r.PingMs = $pingMs
+            $r.PingHost = $global:NeonPingHost
+            $r.PingCount = $global:NeonPingHist.Count
+            $r.PingLoss = 100.0 * $lost / $global:NeonPingHist.Count
+        }
+
+        # 7) Quality of the connection: router, jitter, DNS server, Wi-Fi (only when the "Качество связи" block is shown)
+        if ($NeonWantNetq) {
+            try {
+                . ([scriptblock]::Create([string]$NeonLib))
+                $quality = Get-NetQuality
+                foreach ($key in @($quality.Keys)) { $r.$key = $quality[$key] }
+            } catch {}
+        }
+
+        # 6) Extra readings, only for the blocks that are on the screen
+        $want = ',' + [string]$NeonWantExtra + ','
+
+        # processor frequency (as Task Manager counts it) and the load of every thread
+        if ($want -like '*,freq,*' -or $want -like '*,cores,*') {
+            try {
+                if ($global:NeonBaseMhz -eq $null) {
+                    $global:NeonBaseMhz = 0.0
+                    $first = @(Get-WmiObject -Class Win32_Processor | Select-Object -First 1)
+                    if ($first.Count -gt 0) { $global:NeonBaseMhz = [double]$first[0].MaxClockSpeed }
+                }
+                $loads = @{}
+                $total = $null
+                foreach ($item in @(Get-WmiObject -Class Win32_PerfFormattedData_Counters_ProcessorInformation)) {
+                    $name = [string]$item.Name
+                    if ($name -eq '_Total') { $total = $item }
+                    elseif ($name -match '^(\d+),(\d+)$') {
+                        $index = ([int]$Matches[1]) * 1000 + ([int]$Matches[2])
+                        $loads[$index] = [double]$item.PercentProcessorTime
+                    }
+                }
+                if ($total -ne $null) {
+                    $perf = 0.0
+                    try { $perf = [double]$total.PercentProcessorPerformance } catch {}
+                    if ($perf -gt 0 -and $global:NeonBaseMhz -gt 0) { $r.CpuMhz = $global:NeonBaseMhz * $perf / 100 }
+                    elseif ([double]$total.ProcessorFrequency -gt 0) { $r.CpuMhz = [double]$total.ProcessorFrequency }
+                }
+                if ($loads.Count -gt 0) {
+                    $ordered = @()
+                    foreach ($index in @($loads.Keys | Sort-Object)) { $ordered += [string][int][Math]::Round($loads[$index]) }
+                    $r.Cores = $ordered -join ','
+                }
+            } catch {}
+        }
+
+        # disk activity: all physical disks together
+        if ($want -like '*,io,*') {
+            try {
+                $disk = @(Get-WmiObject -Class Win32_PerfFormattedData_PerfDisk_PhysicalDisk -Filter "Name='_Total'" | Select-Object -First 1)
+                if ($disk.Count -gt 0) {
+                    $r.DiskRead = [double]$disk[0].DiskReadBytesPersec
+                    $r.DiskWrite = [double]$disk[0].DiskWriteBytesPersec
+                    $r.DiskBusy = [Math]::Min([double]100, [double]$disk[0].PercentDiskTime)
+                }
+            } catch {}
+        }
+
+        # the busiest programs: processor time used since the previous check
+        if ($want -like '*,topcpu,*') {
+            try {
+                $logical = [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS)
+                $stamp = [DateTime]::UtcNow
+                $used = @{}
+                $called = @{}
+                foreach ($process in [System.Diagnostics.Process]::GetProcesses()) {
+                    try {
+                        $called[$process.Id] = $process.ProcessName
+                        $used[$process.Id] = $process.TotalProcessorTime.TotalSeconds
+                    } catch {}
+                    $process.Dispose()
+                }
+                if ($global:NeonProcPrev -ne $null) {
+                    $elapsed = ($stamp - $global:NeonProcAt).TotalSeconds
+                    if ($elapsed -gt 0.5) {
+                        $byName = @{}
+                        foreach ($id in $used.Keys) {
+                            if ($global:NeonProcPrev.ContainsKey($id)) {
+                                $delta = $used[$id] - $global:NeonProcPrev[$id]
+                                if ($delta -gt 0) { $byName[$called[$id]] = [double]$byName[$called[$id]] + $delta }
+                            }
+                        }
+                        $pieces = @()
+                        foreach ($entry in @($byName.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First 5)) {
+                            $percent = 100.0 * $entry.Value / ($elapsed * $logical)
+                            $pieces += (([string]$entry.Key -replace '[|;]', '') + '|' + ([Math]::Round($percent, 1)).ToString([System.Globalization.CultureInfo]::InvariantCulture))
+                        }
+                        $r.TopCpu = $pieces -join ';'
+                    }
+                }
+                $global:NeonProcPrev = $used
+                $global:NeonProcAt = $stamp
+            } catch {}
+        } else {
+            $global:NeonProcPrev = $null
+        }
+
+        $r
+    }
+
+    $probe = @{ Ps = $null; Handle = $null; Data = $null }
+    $runspace = $null
+    try {
+        $runspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+        $runspace.Open()
+    } catch { $runspace = $null }
+
+    function Start-GpuProbe {
+        if ($runspace -eq $null -or $probe.Handle -ne $null) { return }
+        try {
+            $ps = [System.Management.Automation.PowerShell]::Create()
+            $ps.Runspace = $runspace
+            try {
+                $runspace.SessionStateProxy.SetVariable('NeonWantPing', [bool]$state.WantPing)
+                $runspace.SessionStateProxy.SetVariable('NeonWantExtra', [string]$state.WantExtra)
+                $runspace.SessionStateProxy.SetVariable('NeonWantNetq', [bool]$state.WantNetq)
+                $runspace.SessionStateProxy.SetVariable('NeonLib', [string]$netLib)
+            } catch { Write-Log 'probe-vars' $_.Exception.Message 0 }
+            [void]$ps.AddScript($gpuScript.ToString())
+            $probe.Ps = $ps
+            $probe.Handle = $ps.BeginInvoke()
+        } catch {
+            $probe.Ps = $null
+            $probe.Handle = $null
+        }
+    }
+
+    function Receive-GpuProbe {
+        if ($probe.Handle -ne $null -and $probe.Handle.IsCompleted) {
+            try {
+                $out = $probe.Ps.EndInvoke($probe.Handle)
+                if ($out.Count -gt 0) { $probe.Data = $out[0] }
+                else { Write-Log 'probe' 'the hardware probe returned nothing' 0 }
+            } catch { Write-Log 'probe' $_.Exception.Message 0 }
+            try { $probe.Ps.Dispose() } catch {}
+            $probe.Ps = $null
+            $probe.Handle = $null
+        }
+    }
+
+    # ----- Settings toggles, alerts, compact strip, shutdown timer -----
+    function Switch-Setting([string]$key) {
+        try {
+            $fresh = Read-Style
+            if ($fresh[$key] -eq '1') { $fresh[$key] = '0' } else { $fresh[$key] = '1' }
+            Write-Style $fresh
+        } catch {}
+    }
+
+    # ----- Quick appearance: everything is changed right from the right-click menu -----
+    function Set-StyleValue([string]$key, [string]$value) {
+        try {
+            $fresh = Read-Style
+            $fresh[$key] = $value
+            Write-Style $fresh
+        } catch {}
+    }
+
+    function New-ChoiceItem([string]$header, [string]$value, [string]$key) {
+        $item = New-Object System.Windows.Controls.MenuItem
+        $item.Header = $header
+        $item.Tag = @($key, $value)
+        $item.IsCheckable = $true
+        $item.Add_Click({ Set-StyleValue ([string]$args[0].Tag[0]) ([string]$args[0].Tag[1]) })
+        return $item
+    }
+
+    function Mark-Choices($menuItem, [string]$current) {
+        foreach ($entry in $menuItem.Items) {
+            if ($entry -is [System.Windows.Controls.MenuItem] -and $entry.Tag -ne $null) {
+                $entry.IsChecked = ($entry.Tag[1] -eq $current)
+            }
+        }
+    }
+
+    function Switch-Block([string]$key) {
+        try {
+            $fresh = Read-Style
+            $current = @($fresh.Hidden -split ',')
+            $hidden = @($current | Where-Object { $_ -and $_ -ne $key })
+            if ($current -notcontains $key) { $hidden += $key }
+            $fresh.Hidden = $hidden -join ','
+            Write-Style $fresh
+        } catch {}
+    }
+
+    # Without "on top" the widget lies on the desktop: above the wallpaper, below every window
+    function Place-OnDesktop {
+        if ($window.Topmost) { return }
+        if ($state.Hwnd.ToInt64() -eq 0) { return }
+        try { [NeonSys]::ToDesktopLevel($state.Hwnd) } catch {}
+    }
+
+    function Get-CpuTempText {
+        $g = $probe.Data
+        if ($g -eq $null -or $g.CpuTemp -lt 0) { return '' }
+        if ($g.CpuApprox) { return ('~{0:N0}°C' -f $g.CpuTemp) }
+        return ('{0:N0}°C' -f $g.CpuTemp)
+    }
+
+    function Read-FreeSpace {
+        $minGb = -1.0
+        $minName = ''
+        foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
+            try {
+                if ($drive.DriveType -eq 'Fixed' -and $drive.IsReady -and $drive.TotalSize -gt 20GB) {
+                    $free = $drive.TotalFreeSpace / 1GB
+                    if ($minGb -lt 0 -or $free -lt $minGb) {
+                        $minGb = $free
+                        $minName = $drive.Name.Substring(0, 2)
+                    }
+                }
+            } catch {}
+        }
+        $state.FreeGb = $minGb
+        $state.FreeName = $minName
+    }
+
+    # A problem counts only after it lasts the chosen number of seconds
+    function Update-Alerts {
+        $cfg = $state.Cfg
+        $active = @{}
+        if ($cfg.AlertOn) {
+            $g = $probe.Data
+            if ($cfg.Cpu -gt 0 -and $state.Cpu -ge $cfg.Cpu) { $state.Hold.cpu = $state.Hold.cpu + 1 } else { $state.Hold.cpu = 0 }
+            if ($cfg.Ram -gt 0 -and $state.Ram -ge $cfg.Ram) { $state.Hold.ram = $state.Hold.ram + 1 } else { $state.Hold.ram = 0 }
+            if ($cfg.Gpu -gt 0 -and $g -ne $null -and $g.Temp -ge $cfg.Gpu) { $state.Hold.gpu = $state.Hold.gpu + 1 } else { $state.Hold.gpu = 0 }
+            if ($state.Hold.cpu -ge $cfg.Delay) { $active.cpu = ('Процессор {0}%' -f $state.Cpu) }
+            if ($state.Hold.ram -ge $cfg.Delay) { $active.ram = ('Память {0:N0}%' -f $state.Ram) }
+            if ($state.Hold.gpu -ge $cfg.Delay) { $active.gpu = ('Видеокарта {0:N0} °C' -f $g.Temp) }
+            if ($cfg.Disk -gt 0) {
+                if ($state.Tick % 10 -eq 1) { Read-FreeSpace }
+                if ($state.FreeGb -ge 0 -and $state.FreeGb -lt $cfg.Disk) {
+                    $active.disk = ('Диск {0}: свободно {1:N0} ГБ' -f $state.FreeName, $state.FreeGb)
+                }
+            }
+            try {
+                if ($pcLoaded -and $pcData.Disks -ne $null -and [string]$pcData.Disks.Alert -ne '') { $active.dhealth = [string]$pcData.Disks.Alert }
+            } catch {}
+        }
+
+        $gained = $false
+        foreach ($key in @($active.Keys)) {
+            if (-not $state.Active.ContainsKey($key)) { $gained = $true }
+        }
+        $state.Active = $active
+
+        if ($active.Count -gt 0) {
+            $parts = @()
+            foreach ($key in 'cpu', 'ram', 'gpu', 'disk', 'dhealth') {
+                if ($active.ContainsKey($key)) { $parts += $active[$key] }
+            }
+            $banner.Text = '⚠ ' + ($parts -join ' · ')
+            $banner.Visibility = 'Visible'
+            $state.Blink = -not $state.Blink
+            if ($state.Blink) { $back.BorderBrush = Get-Brush '#FF3B5C' } else { $back.BorderBrush = Get-Brush $state.Theme.accent }
+            $state.WasActive = $true
+            if ($cfg.Sound -and ($gained -or (($state.Tick - $state.SoundTick) -ge 300))) {
+                try { [System.Media.SystemSounds]::Exclamation.Play() } catch {}
+                $state.SoundTick = $state.Tick
+            }
+        } elseif ($state.WasActive) {
+            $banner.Visibility = 'Collapsed'
+            $back.BorderBrush = Get-Brush $state.Theme.accent
+            $state.WasActive = $false
+        }
+    }
+
+    function Add-Run([string]$text, [string]$color) {
+        $run = New-Object System.Windows.Documents.Run($text)
+        $run.Foreground = Get-Brush $color
+        $strip.Inlines.Add($run)
+    }
+
+    function Add-Value([string]$text, [bool]$hot) {
+        if ($hot) { Add-Run $text '#FF3B5C' } else { Add-Run $text '#D7E0FF' }
+    }
+
+    # Compact line: CPU load and temperature, RAM load, video card load and temperature
+    function Show-Strip {
+        $theme = $state.Theme
+        $g = $probe.Data
+        $strip.Inlines.Clear()
+        Add-Run 'CPU ' $theme.cpu
+        Add-Value ('{0}%' -f $state.Cpu) ($state.Cpu -ge 85)
+        if ($g -ne $null -and $g.CpuTemp -ge 0) {
+            Add-Run ' ' '#D7E0FF'
+            Add-Value (Get-CpuTempText) ($g.CpuTemp -ge 85)
+        }
+        Add-Run '   RAM ' $theme.ram
+        Add-Value ('{0:N0}%' -f $state.Ram) ($state.Ram -ge 85)
+        if ($g -ne $null -and ($g.Load -ge 0 -or $g.Temp -ge 0)) {
+            Add-Run '   GPU ' $theme.gpu
+            if ($g.Load -ge 0) { Add-Value ('{0:N0}%' -f $g.Load) ($g.Load -ge 90) }
+            if ($g.Load -ge 0 -and $g.Temp -ge 0) { Add-Run ' ' '#D7E0FF' }
+            if ($g.Temp -ge 0) { Add-Value ('{0:N0}°C' -f $g.Temp) ($g.Temp -ge 80) }
+        }
+    }
+
+    # The countdown itself is run by Windows (shutdown.exe), so it survives closing the widget
+    function Invoke-Shutdown([string]$arguments) {
+        $process = Start-Process -FilePath 'shutdown.exe' -ArgumentList $arguments -WindowStyle Hidden -PassThru -Wait
+        return $process.ExitCode
+    }
+
+    function Get-BootTicks {
+        $ms = [double][NeonSys]::GetTickCount64()
+        return [DateTime]::UtcNow.AddMilliseconds(0 - $ms).Ticks
+    }
+
+    function Update-Countdown {
+        if ($state.ShutdownAt -eq $null) {
+            $countdown.Visibility = 'Collapsed'
+            return
+        }
+        $left = $state.ShutdownAt - (Get-Date)
+        if ($left.TotalSeconds -lt -120) {
+            # the time is long up, yet the PC is still on: forget the timer
+            $state.ShutdownAt = $null
+            try { if (Test-Path -LiteralPath $shutdownFile) { Remove-Item -LiteralPath $shutdownFile } } catch {}
+            $countdown.Visibility = 'Collapsed'
+            return
+        }
+        if ($left.TotalSeconds -le 0) {
+            $countdown.Text = 'Выключаюсь...'
+        } else {
+            $hours = [int][Math]::Floor($left.TotalHours)
+            if ($hours -ge 1) { $countdown.Text = 'Выключение через {0}:{1:00}:{2:00}' -f $hours, $left.Minutes, $left.Seconds }
+            else { $countdown.Text = 'Выключение через {0:00}:{1:00}' -f $left.Minutes, $left.Seconds }
+        }
+        $countdown.Visibility = 'Visible'
+    }
+
+    function Start-ShutdownTimer([int]$minutes) {
+        if ($minutes -lt 1 -or $minutes -gt 1440) { return }
+        try {
+            [void](Invoke-Shutdown '/a')
+            $line = '/s /t {0}' -f ($minutes * 60)
+            if ($state.Style.ForceOff -eq '1') { $line += ' /f' }
+            $code = Invoke-Shutdown $line
+            if ($code -ne 0) {
+                [void][System.Windows.MessageBox]::Show(('Windows не принял команду выключения (код {0}).' -f $code), 'Таймер выключения')
+                return
+            }
+            $state.ShutdownAt = (Get-Date).AddMinutes($minutes)
+            if (-not (Test-Path -LiteralPath $configDir)) { [void](New-Item -ItemType Directory -Path $configDir) }
+            Set-Content -LiteralPath $shutdownFile -Value @([string]$state.ShutdownAt.ToUniversalTime().Ticks, [string](Get-BootTicks))
+            Update-Countdown
+        } catch {
+            [void][System.Windows.MessageBox]::Show('Не удалось запустить таймер: ' + $_.Exception.Message, 'Таймер выключения')
+        }
+    }
+
+    function Stop-ShutdownTimer {
+        try { [void](Invoke-Shutdown '/a') } catch {}
+        $state.ShutdownAt = $null
+        try { if (Test-Path -LiteralPath $shutdownFile) { Remove-Item -LiteralPath $shutdownFile } } catch {}
+        Update-Countdown
+    }
+
+    # After a restart of the widget: pick the timer up again, unless the PC was restarted meanwhile
+    function Restore-ShutdownTimer {
+        if (-not (Test-Path -LiteralPath $shutdownFile)) { return }
+        try {
+            $saved = @(Get-Content -LiteralPath $shutdownFile)
+            $at = (New-Object System.DateTime -ArgumentList ([long]$saved[0]), ([System.DateTimeKind]::Utc)).ToLocalTime()
+            $sameBoot = ([Math]::Abs([long]$saved[1] - [long](Get-BootTicks)) -lt 1200000000)
+            if ($at -gt (Get-Date) -and $sameBoot) { $state.ShutdownAt = $at }
+            else { Remove-Item -LiteralPath $shutdownFile }
+        } catch {}
+    }
+
+    # Writes problems to error.log (each distinct message once), instead of swallowing them silently
+    $logFile = Join-Path $configDir 'error.log'
+    $logged = @{}
+    function Write-Log([string]$where, [string]$message, [int]$line) {
+        try {
+            $mark = $where + '|' + $message
+            if ($logged.ContainsKey($mark)) { return }
+            $logged[$mark] = $true
+            if (-not (Test-Path -LiteralPath $configDir)) { [void](New-Item -ItemType Directory -Path $configDir) }
+            if ((Test-Path -LiteralPath $logFile) -and ((Get-Item -LiteralPath $logFile).Length -gt 100KB)) { Remove-Item -LiteralPath $logFile }
+            $text = '{0}  {1}: {2} (line {3})' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $where, $message, $line
+            Add-Content -LiteralPath $logFile -Value $text
+        } catch {}
+    }
+
+    # One failing part must not stop the others from updating
+    function Try-Part([string]$name, [scriptblock]$body) {
+        try { & $body } catch { Write-Log $name $_.Exception.Message $_.InvocationInfo.ScriptLineNumber }
+    }
+
+    # ----- Reminders: "in 15 minutes", "every 20 minutes" -----
+    function Format-Left($span) {
+        $hours = [int][Math]::Floor($span.TotalHours)
+        if ($hours -ge 1) { return ('{0}:{1:00}:{2:00}' -f $hours, $span.Minutes, $span.Seconds) }
+        return ('{0:00}:{1:00}' -f $span.Minutes, $span.Seconds)
+    }
+
+    # A reminder that has gone off lifts the widget above all windows until it is clicked (or 10 minutes pass)
+    function Clear-Alarm {
+        $state.AlarmText = ''
+        $window.Topmost = ($state.Style.OnTop -eq '1')
+        Place-OnDesktop
+    }
+
+    function Update-Reminders {
+        $now = Get-Date
+        $due = @($state.Reminders | Where-Object { $_.At -le $now })
+        foreach ($item in $due) {
+            [void]$state.Reminders.Remove($item)
+            if ($item.Every -gt 0) {
+                $item.At = $now.AddMinutes($item.Every)
+                [void]$state.Reminders.Add($item)
+            }
+            $state.AlarmText = [string]$item.Text
+            $state.AlarmAt = $now
+            $state.AlarmSound = 0
+            $state.AlarmNext = $state.Tick
+        }
+
+        if ($state.AlarmText) {
+            if (($now - $state.AlarmAt).TotalMinutes -ge 10) {
+                Clear-Alarm
+            } else {
+                $window.Topmost = $true
+                $state.Blink2 = -not $state.Blink2
+                if ($state.Blink2) { $reminder.Foreground = Get-Brush '#FFE14D' } else { $reminder.Foreground = Get-Brush '#FF8A3D' }
+                $reminder.FontWeight = [System.Windows.FontWeights]::Bold
+                $reminder.Text = '⏰ ' + $state.AlarmText + ' (нажмите, чтобы закрыть)'
+                $reminder.Visibility = 'Visible'
+                if ($state.AlarmSound -lt 3 -and $state.Tick -ge $state.AlarmNext) {
+                    try { [System.Media.SystemSounds]::Exclamation.Play() } catch {}
+                    $state.AlarmSound = $state.AlarmSound + 1
+                    $state.AlarmNext = $state.Tick + 5
+                }
+                return
+            }
+        }
+
+        if ($state.Reminders.Count -gt 0) {
+            $next = $null
+            foreach ($item in $state.Reminders) {
+                if ($next -eq $null -or $item.At -lt $next.At) { $next = $item }
+            }
+            $reminder.Foreground = Get-Brush '#7DD3FC'
+            $reminder.FontWeight = [System.Windows.FontWeights]::Normal
+            $line = '⏰ ' + $next.Text + ' · через ' + (Format-Left ($next.At - $now))
+            if ($state.Reminders.Count -gt 1) { $line += (' (ещё {0})' -f ($state.Reminders.Count - 1)) }
+            $reminder.Text = $line
+            $reminder.Visibility = 'Visible'
+        } else {
+            $reminder.Visibility = 'Collapsed'
+        }
+    }
+
+    function Add-Reminder([int]$minutes, [string]$text, [int]$every) {
+        if ($minutes -lt 1 -or $minutes -gt 1440) { return }
+        if (-not $text) { $text = 'Время вышло' }
+        if ($every -gt 0) {
+            # a repeating reminder is not added twice
+            foreach ($old in @($state.Reminders | Where-Object { $_.Every -gt 0 -and $_.Text -eq $text })) { [void]$state.Reminders.Remove($old) }
+        }
+        [void]$state.Reminders.Add(@{ At = (Get-Date).AddMinutes($minutes); Text = $text; Every = $every })
+        Update-Reminders
+    }
+
+    function Clear-Reminders {
+        $state.Reminders.Clear()
+        Clear-Alarm
+        Update-Reminders
+    }
+
+    # ----- Quick actions from the menu -----
+    function Confirm-Action([string]$question) {
+        $answer = [System.Windows.MessageBox]::Show($question, 'Neon Monitor', 'YesNo', 'Question', 'No')
+        return ($answer -eq 'Yes')
+    }
+
+    function Copy-PcInfo {
+        $lines = New-Object System.Collections.ArrayList
+        [void]$lines.Add('Сведения о компьютере (' + (Get-Date).ToString('dd.MM.yyyy HH:mm') + ')')
+        foreach ($entry in $info) { [void]$lines.Add(([string]$entry[0] + ': ' + [string]$entry[1])) }
+        $g = $probe.Data
+        $current = 'Сейчас: процессор {0}%' -f $state.Cpu
+        if ($g -ne $null -and $g.CpuMhz -gt 0) { $current += (', {0:N1} ГГц' -f ($g.CpuMhz / 1000)) }
+        $heat = Get-CpuTempText
+        if ($heat) { $current += (', ' + $heat) }
+        $current += (', память {0:N0}%' -f $state.Ram)
+        if ($g -ne $null -and $g.Load -ge 0) { $current += (', видеокарта {0:N0}%' -f $g.Load) }
+        if ($g -ne $null -and $g.Temp -ge 0) { $current += (', {0:N0} °C' -f $g.Temp) }
+        [void]$lines.Add($current)
+        [System.Windows.Clipboard]::SetText(($lines -join "`r`n"))
+        [void][System.Windows.MessageBox]::Show('Сведения о компьютере скопированы в буфер обмена.', 'Neon Monitor')
+    }
+
+    function Invoke-QuickAction([string]$action) {
+        try {
+            switch ($action) {
+                'taskmgr'  { Start-Process -FilePath 'taskmgr.exe' }
+                'tools'    {
+                    if (Test-Path -LiteralPath $toolsFile) { Start-Process -FilePath $toolsFile -WindowStyle Minimized }
+                    else { [void][System.Windows.MessageBox]::Show('Положите NeonTools.bat в ту же папку, что и виджет.', 'Neon Monitor') }
+                }
+                'settings' { Start-Process -FilePath 'ms-settings:' }
+                'downloads' { Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + (Join-Path $env:USERPROFILE 'Downloads') + '"') }
+                'lock'     { Start-Process -FilePath 'rundll32.exe' -ArgumentList 'user32.dll,LockWorkStation' }
+                'sleep'    {
+                    if (Confirm-Action 'Перевести компьютер в спящий режим?') {
+                        [void][System.Windows.Forms.Application]::SetSuspendState([System.Windows.Forms.PowerState]::Suspend, $false, $false)
+                    }
+                }
+                'restart'  {
+                    if (Confirm-Action ("Перезагрузить компьютер?`nНесохранённые данные могут быть потеряны.")) {
+                        Stop-ShutdownTimer
+                        [void](Invoke-Shutdown '/r /t 5')
+                    }
+                }
+                'poweroff' {
+                    if (Confirm-Action ("Выключить компьютер?`nНесохранённые данные могут быть потеряны.")) {
+                        Stop-ShutdownTimer
+                        [void](Invoke-Shutdown '/s /t 5')
+                    }
+                }
+                'copy'     { Copy-PcInfo }
+                'log'      {
+                    if (Test-Path -LiteralPath $logFile) { Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + $logFile + '"') }
+                    else { [void][System.Windows.MessageBox]::Show('Журнал пуст: ошибок не было.', 'Neon Monitor') }
+                }
+                'folder'   {
+                    if (-not (Test-Path -LiteralPath $configDir)) { [void](New-Item -ItemType Directory -Path $configDir) }
+                    Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $configDir + '"')
+                }
+            }
+        } catch { Write-Log 'action' ($action + ': ' + $_.Exception.Message) 0 }
+    }
+
+    # ----- Internet mode: "Качество связи" block, diagnostics, speed test, DNS -----
+    # The code lives in text and is loaded in a try block: a mistake in it only switches this part off (see error.log)
+    $speedUrlFile = Join-Path $configDir 'speedurl.txt'
+    $netJob = @{ Ps = $null; Rs = $null; Handle = $null; Kind = ''; Title = ''; Started = $null }
+    $netLib = @'
+@@include modules/net/lib.ps1@@
+'@
+    $netDiagBody = @'
+@@include modules/net/diag.ps1@@
+'@
+    $netSpeedBody = @'
+@@include modules/net/speed.ps1@@
+'@
+    $netDnsBody = @'
+@@include modules/net/dns.ps1@@
+'@
+    $netUiCode = @'
+@@include modules/net/ui.ps1@@
+'@
+    $netLoaded = $false
+    try {
+        . ([scriptblock]::Create($netLib))
+        . ([scriptblock]::Create($netUiCode))
+        $netLoaded = $true
+    } catch { Write-Log 'net-load' $_.Exception.Message 0 }
+
+    # ----- PC checks: "Почему тормозит ПК" and "Здоровье дисков" -----
+    # Like the Internet mode, the code lives in text and is loaded in a try block: a mistake only switches this part off
+    $pcJob = @{ Ps = $null; Rs = $null; Handle = $null; Kind = ''; Title = ''; Quiet = $false; Started = $null }
+    $dhJob = @{ Ps = $null; Rs = $null; Handle = $null; Kind = ''; Title = ''; Quiet = $true; Started = $null }
+    $pcData = @{ Disks = $null; Stamp = 0; NextAt = (Get-Date).AddSeconds(6); SensorAt = (Get-Date).AddSeconds(8); SensorTried = $false }
+    $pcTask = 'NeonMonitorAdmin'
+    $sensorDir = Join-Path $env:ProgramFiles 'NeonMonitor\sensor'
+    $pcAdmin = $false
+    try { $pcAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch {}
+    $pcLib = @'
+@@include modules/pc/lib.ps1@@
+'@
+    $pcDiskBody = @'
+@@include modules/pc/disk.ps1@@
+'@
+    $pcWhoBody = @'
+@@include modules/pc/who.ps1@@
+'@
+    $pcDiagBody = @'
+@@include modules/pc/diag.ps1@@
+'@
+    $pcSensorBody = @'
+@@include modules/pc/sensor.ps1@@
+'@
+    $pcWifiBody = @'
+@@include modules/pc/wifi.ps1@@
+'@
+    $pcSensorInstallBody = @'
+@@include modules/pc/sensor-install.ps1@@
+'@
+    $pcUiCode = @'
+@@include modules/pc/ui.ps1@@
+'@
+    $pcLoaded = $false
+    try {
+        . ([scriptblock]::Create($pcLib))
+        . ([scriptblock]::Create($pcUiCode))
+        $pcLoaded = $true
+    } catch { Write-Log 'pc-load' $_.Exception.Message 0 }
+
+    function Show-Data([bool]$full) {
+        $clock.Text = (Get-Date).ToString('HH:mm:ss')
+        if ($pcAdmin) { $clock.Text = 'admin · ' + $clock.Text }
+        Try-Part 'strip' { if ($state.Compact) { Show-Strip } }
+
+        Try-Part 'cpu' {
+            if ($ui.ContainsKey('cpu')) {
+                $cpuText = '{0}%' -f $state.Cpu
+                $g = $probe.Data
+                if ($g -ne $null -and $g.CpuMhz -gt 0) { $cpuText += (' · {0:N1} ГГц' -f ($g.CpuMhz / 1000)) }
+                $cpuTemp = Get-CpuTempText
+                if ($cpuTemp) {
+                    $cpuText += ' · ' + $cpuTemp
+                    $ui.cpu.Value.ToolTip = $null
+                } elseif ($g -ne $null) {
+                    $cpuText += ' · t° —'
+                    $ui.cpu.Value.ToolTip = 'Температура процессора недоступна: Windows не отдаёт её сама. Меню, Диагностика ПК, «Включить датчик температуры» поставит датчик в один клик (нужны права администратора).'
+                }
+                Set-Row $ui.cpu $state.Cpu $cpuText
+            }
+        }
+
+        Try-Part 'graph' {
+            if ($ui.ContainsKey('graph')) {
+                $points = New-Object System.Windows.Media.PointCollection
+                $count = $history.Count
+                for ($i = 0; $i -lt $count; $i++) {
+                    $x = $barWidth - ($count - 1 - $i) * $barWidth / 59
+                    $y = 35 - $history[$i] * 34 / 100
+                    $points.Add((New-Object System.Windows.Point($x, $y)))
+                }
+                $ui.graph.Points = $points
+            }
+        }
+
+        Try-Part 'cores' {
+            if ($ui.ContainsKey('cores')) {
+                $g = $probe.Data
+                $values = @()
+                if ($g -ne $null -and $g.Cores) { $values = @(([string]$g.Cores) -split ',') }
+                if ($values.Count -eq 0) {
+                    if ($g -eq $null) { $ui.coresNote.Text = 'опрос...' } else { $ui.coresNote.Text = 'нет данных' }
+                } else {
+                    $busiest = [double]0
+                    for ($i = 0; $i -lt $ui.cores.Count; $i++) {
+                        $level = [double]0
+                        if ($i -lt $values.Count) { $level = [Math]::Max([double]0, [Math]::Min([double]100, [double]$values[$i])) }
+                        $ui.cores[$i].Height = 34 * $level / 100
+                        if ($level -ge 90) { $ui.cores[$i].Background = $ui.coresHot } else { $ui.cores[$i].Background = $ui.coresBrush }
+                        if ($level -gt $busiest) { $busiest = $level }
+                    }
+                    $ui.coresNote.Text = 'потоков: {0} · макс. {1:N0}%' -f $ui.cores.Count, $busiest
+                }
+            }
+        }
+
+        Try-Part 'ram' {
+            if ($ui.ContainsKey('ram')) {
+                $total = [double]$computer.TotalPhysicalMemory
+                $busy = $total - [double]$computer.AvailablePhysicalMemory
+                $percent = 0
+                if ($total -gt 0) { $percent = 100 * $busy / $total }
+                Set-Row $ui.ram $percent ('{0:N1}/{1:N1} ГБ · {2:N0}%' -f ($busy / 1GB), ($total / 1GB), $percent)
+            }
+        }
+
+        Try-Part 'net' {
+            if ($ui.ContainsKey('net')) {
+                $ui.net.Text = '↓ {0}   ↑ {1}' -f (Format-Speed $state.Down), (Format-Speed $state.Up)
+                $ui.traffic.Text = 'За день: ↓ {0} ↑ {1}' -f (Format-Bytes $state.TrafficDown), (Format-Bytes $state.TrafficUp)
+                if ($full) { $ui.ip.Text = 'IP в сети: ' + (Get-LocalIp) }
+            }
+        }
+
+        Try-Part 'diskio' {
+            if ($ui.ContainsKey('dio')) {
+                $g = $probe.Data
+                if ($g -eq $null) { Set-Row $ui.dio 0 'опрос...' }
+                elseif ($g.DiskBusy -lt 0) { Set-Row $ui.dio 0 'нет данных' }
+                else {
+                    Set-Row $ui.dio $g.DiskBusy ('{0:N0}%' -f $g.DiskBusy)
+                    $ui.dioRead.Right.Text = Format-Speed $g.DiskRead
+                    $ui.dioWrite.Right.Text = Format-Speed $g.DiskWrite
+                }
+            }
+        }
+
+        Try-Part 'topcpu' {
+            if ($ui.ContainsKey('topcpu')) {
+                $g = $probe.Data
+                $lines = @()
+                if ($g -ne $null -and $g.TopCpu) { $lines = @(([string]$g.TopCpu) -split ';') }
+                for ($i = 0; $i -lt $ui.topcpu.Count; $i++) {
+                    if ($i -lt $lines.Count) {
+                        $pair = $lines[$i] -split '\|'
+                        $ui.topcpu[$i].Left.Text = [string]$pair[0]
+                        $ui.topcpu[$i].Right.Text = '{0:N1}%' -f [double]$pair[1]
+                    } else {
+                        $ui.topcpu[$i].Left.Text = ''
+                        $ui.topcpu[$i].Right.Text = ''
+                    }
+                }
+                if ($lines.Count -eq 0) { $ui.topcpu[0].Left.Text = 'опрос...' }
+            }
+        }
+
+        Try-Part 'ping' {
+            if ($ui.ContainsKey('ping')) {
+                $g = $probe.Data
+                if ($g -eq $null -or $g.PingCount -eq 0) {
+                    Set-Row $ui.ping 0 'опрос...'
+                    $ui.pingNote.Text = ''
+                } else {
+                    if ($g.PingMs -ge 0) {
+                        $level = $g.PingMs / 2
+                        if ($g.PingLoss -ge 10) { $level = 100 }
+                        Set-Row $ui.ping $level ('{0:N0} мс' -f $g.PingMs)
+                    } else {
+                        Set-Row $ui.ping 100 'нет ответа'
+                    }
+                    $ui.pingNote.Text = 'потери пакетов: {0:N0}% · {1}' -f $g.PingLoss, $g.PingHost
+                }
+            }
+        }
+
+        Try-Part 'netq' {
+            if ($ui.ContainsKey('nqGw')) {
+                if ($netLoaded) { Show-NetBlock }
+                else { $ui.nqVerdict.Text = 'модуль не загрузился, см. журнал ошибок' }
+            }
+        }
+
+        Try-Part 'dhealth' {
+            if ($ui.ContainsKey('dhList')) {
+                if ($pcLoaded) { Show-DiskBlock }
+                elseif ($ui.dhShown -ne -2) {
+                    $ui.dhShown = -2
+                    $ui.dhList.Children.Clear()
+                    [void]$ui.dhList.Children.Add((New-Text 'модуль не загрузился, см. журнал ошибок' '#FF3B5C'))
+                }
+            }
+        }
+
+        Try-Part 'gpu' {
+            if ($ui.ContainsKey('gpu')) {
+                $g = $probe.Data
+                $card = 'Видеокарта'
+                if ($gpuName) { $card = $gpuName }
+                if ($g -ne $null -and $g.Name) { $card = Format-Name $g.Name }
+                $ui.gpuName.Text = $card
+                if ($g -eq $null) {
+                    Set-Row $ui.gpuLoad 0 'опрос...'
+                    Set-Row $ui.gpuTemp 0 'опрос...'
+                    $ui.gpuMem.Panel.Visibility = 'Collapsed'
+                } else {
+                    if ($g.Load -ge 0) { Set-Row $ui.gpuLoad $g.Load ('{0:N0}%' -f $g.Load) }
+                    else { Set-Row $ui.gpuLoad 0 'нет данных' }
+                    if ($g.Temp -ge 0) { Set-Row $ui.gpuTemp $g.Temp ('{0:N0} °C' -f $g.Temp) }
+                    else { Set-Row $ui.gpuTemp 0 'нет данных' }
+                    if ($g.MemTotal -gt 0 -and $g.MemUsed -ge 0) {
+                        $ui.gpuMem.Panel.Visibility = 'Visible'
+                        $memPercent = 100 * $g.MemUsed / $g.MemTotal
+                        Set-Row $ui.gpuMem $memPercent ('{0:N1}/{1:N1} ГБ · {2:N0}%' -f ($g.MemUsed / 1024), ($g.MemTotal / 1024), $memPercent)
+                    } else {
+                        $ui.gpuMem.Panel.Visibility = 'Collapsed'
+                    }
+                }
+            }
+        }
+
+        Try-Part 'disks' { if ($full -and $ui.ContainsKey('disks')) { Update-Disks } }
+        Try-Part 'top' { if ($full -and $ui.ContainsKey('top')) { Update-Top } }
+
+        Try-Part 'uptime' {
+            if ($ui.ContainsKey('uptime')) {
+                $time = [TimeSpan]::FromMilliseconds([double][NeonSys]::GetTickCount64())
+                $days = [int][Math]::Floor($time.TotalDays)
+                if ($days -ge 1) { $line = 'ПК работает: {0} д {1} ч' -f $days, $time.Hours }
+                else { $line = 'ПК работает: {0} ч {1} мин' -f $time.Hours, $time.Minutes }
+                $power = [System.Windows.Forms.SystemInformation]::PowerStatus
+                if (([int]$power.BatteryChargeStatus -band 128) -eq 0) {
+                    $line += (' · батарея {0:N0}%' -f ($power.BatteryLifePercent * 100))
+                }
+                $ui.uptime.Text = $line
+            }
+        }
+    }
+
+    # ----- Desktop decoration: snow and falling leaves -----
+    # The animation runs in compiled code (NeonDeco). A transparent window that lets mouse clicks through shows it.
+    # It is compiled only when the decoration is switched on, so a problem there cannot stop the widget.
+    $decoCode = @'
+@@include modules/deco/deco.cs@@
+'@
+    $decoModes = @{ snow = 1; leaves = 2 }
+    $deco = @{ Window = $null; Bitmap = $null; Rect = $null; Stride = 0; Timer = $null; Kind = ''; Level = 0
+               Hwnd = [IntPtr]::Zero; Frames = 0; Hidden = $false; Ready = $false; Failed = $false; W = 0; H = 0 }
+
+    function Initialize-Deco {
+        if ($deco.Ready) { return $true }
+        if ($deco.Failed) { return $false }
+        try {
+            Add-Type -TypeDefinition $decoCode -ErrorAction Stop
+            $deco.Ready = $true
+        } catch {
+            $deco.Failed = $true
+            Write-Log 'deco-compile' $_.Exception.Message 0
+        }
+        return $deco.Ready
+    }
+
+    function Stop-Deco {
+        if ($deco.Timer -ne $null) {
+            try { $deco.Timer.Stop() } catch {}
+            $deco.Timer = $null
+        }
+        if ($deco.Window -ne $null) {
+            try { $deco.Window.Close() } catch {}
+            $deco.Window = $null
+        }
+        $deco.Bitmap = $null
+        $deco.Kind = ''
+        $deco.Hidden = $false
+    }
+
+    # Every second: a full-screen program in front pauses the decoration; a changed screen size restarts it
+    function Check-Deco {
+        $screen = [System.Windows.Forms.Screen]::PrimaryScreen
+        if ([int]$screen.Bounds.Width -ne $deco.W -or [int]$screen.Bounds.Height -ne $deco.H) {
+            $kind = $deco.Kind
+            $level = $deco.Level
+            Start-Deco $kind $level
+            return
+        }
+        $full = [NeonDeco]::FullscreenActive([int]$deco.W, [int]$deco.H)
+        if ($full -and -not $deco.Hidden) {
+            $deco.Window.Visibility = 'Hidden'
+            $deco.Hidden = $true
+        } elseif ((-not $full) -and $deco.Hidden) {
+            $deco.Window.Visibility = 'Visible'
+            $deco.Hidden = $false
+            [NeonDeco]::Raise($deco.Hwnd)
+        } elseif ((-not $full) -and ($deco.Frames % 75 -eq 0)) {
+            [NeonDeco]::Raise($deco.Hwnd)
+        }
+    }
+
+    function Step-Deco {
+        if ($deco.Window -eq $null) { return }
+        try {
+            $deco.Frames++
+            if ($deco.Frames % 25 -eq 0) { Check-Deco }
+            if ($deco.Hidden -or $deco.Window -eq $null) { return }
+            [NeonDeco]::Frame()
+            $deco.Bitmap.WritePixels($deco.Rect, [NeonDeco]::Pixels, $deco.Stride, 0)
+        } catch { Write-Log 'deco-frame' $_.Exception.Message $_.InvocationInfo.ScriptLineNumber }
+    }
+
+    function Start-Deco([string]$kind, [int]$level) {
+        if (-not (Initialize-Deco)) { return }
+        Stop-Deco
+        try {
+            $screen = [System.Windows.Forms.Screen]::PrimaryScreen
+            $nativeW = [int]$screen.Bounds.Width
+            $nativeH = [int]$screen.Bounds.Height
+            $bufScale = [Math]::Min(1.0, 1920.0 / $nativeW)
+            [NeonDeco]::Setup($nativeW, $nativeH, [int]$screen.WorkingArea.Bottom, [int]$PID, $bufScale)
+            [NeonDeco]::SetMode([int]$decoModes[$kind], $level)
+            $bufW = [int][NeonDeco]::BufferWidth
+            $bufH = [int][NeonDeco]::BufferHeight
+
+            $deco.W = $nativeW
+            $deco.H = $nativeH
+            $deco.Kind = $kind
+            $deco.Level = $level
+            $deco.Frames = 0
+            $deco.Hidden = $false
+            $deco.Rect = New-Object System.Windows.Int32Rect(0, 0, $bufW, $bufH)
+            $deco.Stride = $bufW * 4
+            $deco.Bitmap = New-Object System.Windows.Media.Imaging.WriteableBitmap($bufW, $bufH, 96, 96, [System.Windows.Media.PixelFormats]::Pbgra32, $null)
+
+            $image = New-Object System.Windows.Controls.Image
+            $image.Stretch = 'Fill'
+            $image.IsHitTestVisible = $false
+            $image.Source = $deco.Bitmap
+
+            $overlay = New-Object System.Windows.Window
+            $overlay.Title = 'Neon Deco'
+            $overlay.WindowStyle = 'None'
+            $overlay.AllowsTransparency = $true
+            $overlay.Background = [System.Windows.Media.Brushes]::Transparent
+            $overlay.ResizeMode = 'NoResize'
+            $overlay.ShowInTaskbar = $false
+            $overlay.ShowActivated = $false
+            $overlay.Topmost = $true
+            $overlay.IsHitTestVisible = $false
+            $overlay.Left = 0
+            $overlay.Top = 0
+            $overlay.Width = [System.Windows.SystemParameters]::PrimaryScreenWidth
+            $overlay.Height = [System.Windows.SystemParameters]::PrimaryScreenHeight
+            $overlay.Content = $image
+            $deco.Window = $overlay
+            $overlay.Show()
+            $deco.Hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($overlay)).Handle
+            [NeonDeco]::Prepare($deco.Hwnd)
+            [NeonDeco]::Raise($deco.Hwnd)
+
+            $deco.Timer = New-Object System.Windows.Threading.DispatcherTimer([System.Windows.Threading.DispatcherPriority]::Render)
+            $deco.Timer.Interval = [TimeSpan]::FromMilliseconds(40)
+            $deco.Timer.Add_Tick({ Step-Deco })
+            $deco.Timer.Start()
+        } catch {
+            Write-Log 'deco-start' $_.Exception.Message $_.InvocationInfo.ScriptLineNumber
+            Stop-Deco
+        }
+    }
+
+    # Called whenever the settings change
+    function Update-Deco {
+        $kind = [string]$state.Style.Deco
+        $level = Get-Int $state.Style.DecoLevel 2 1 3
+        if (-not $decoModes.ContainsKey($kind)) {
+            Stop-Deco
+            return
+        }
+        if ($deco.Window -eq $null) {
+            Start-Deco $kind $level
+        } elseif ($deco.Kind -ne $kind -or $deco.Level -ne $level) {
+            [NeonDeco]::SetMode([int]$decoModes[$kind], $level)
+            $deco.Kind = $kind
+            $deco.Level = $level
+        }
+    }
+
+    # ----- Appearance -----
+    function Apply-Style {
+        $s = $state.Style
+        $theme = $themes[[string]$s.Theme]
+        if (-not $theme) {
+            $own = '#00F0FF'
+            if ($s.Custom -match '^#[0-9A-Fa-f]{6}$') { $own = $s.Custom }
+            $theme = @{ accent = $own; cpu = $own; ram = $own; gpu = $own; disk = $own; net = $own }
+        }
+        $state.Theme = $theme
+
+        $opacity = 90
+        $size = 100
+        if ($s.Opacity -match '^\d{1,3}$') { $opacity = [int]$s.Opacity }
+        if ($s.Scale -match '^\d{1,3}$') { $size = [int]$s.Scale }
+        $opacity = [Math]::Max(30, [Math]::Min(100, $opacity))
+        $scale = [Math]::Max(80, [Math]::Min(160, $size)) / 100.0
+
+        $titleText.Text = $s.Title
+        $titleText.Foreground = Get-Brush $theme.accent
+        if ($s.Clock -eq '1') { $clock.Visibility = 'Visible' } else { $clock.Visibility = 'Hidden' }
+        $back.Background = Get-Brush ('#{0:X2}0B0F1C' -f [int](255 * $opacity / 100))
+        $back.BorderBrush = Get-Brush $theme.accent
+        $glow = New-Object System.Windows.Media.Effects.DropShadowEffect
+        $glow.Color = [System.Windows.Media.ColorConverter]::ConvertFromString($theme.accent)
+        $glow.BlurRadius = 12
+        $glow.ShadowDepth = 0
+        $glow.Opacity = 0.7
+        $back.Effect = $glow
+        $root.LayoutTransform = New-Object System.Windows.Media.ScaleTransform($scale, $scale)
+        $window.Topmost = ($s.OnTop -eq '1')
+        Place-OnDesktop
+
+        $cfg = @{
+            Compact = ($s.Compact -eq '1')
+            AlertOn = ($s.AlertOn -eq '1')
+            Sound   = ($s.AlertSound -eq '1')
+            Cpu     = (Get-Int $s.AlertCpu 95 0 100)
+            Ram     = (Get-Int $s.AlertRam 90 0 100)
+            Gpu     = (Get-Int $s.AlertGpu 85 0 110)
+            Disk    = (Get-Int $s.AlertDisk 10 0 100)
+            Delay   = (Get-Int $s.AlertDelay 30 5 120)
+        }
+        $state.Cfg = $cfg
+        $state.Compact = $cfg.Compact
+        $state.Hold = @{ cpu = 0; ram = 0; gpu = 0 }
+        $state.Active = @{}
+        $state.WasActive = $false
+        $banner.Visibility = 'Collapsed'
+
+        $blocks.Children.Clear()
+        $ui.Clear()
+        if ($cfg.Compact) {
+            $root.Width = 350
+            $header.Visibility = 'Collapsed'
+            $blocks.Visibility = 'Collapsed'
+            $strip.Visibility = 'Visible'
+        } else {
+            $root.Width = 260
+            $header.Visibility = 'Visible'
+            $blocks.Visibility = 'Visible'
+            $strip.Visibility = 'Collapsed'
+            $hidden = @($s.Hidden -split ',')
+            foreach ($key in (Get-Order $s)) {
+                if ($hidden -notcontains $key) { [void]$blocks.Children.Add((New-Block $key $theme)) }
+            }
+        }
+        $state.WantNetq = ($ui.ContainsKey('nqGw') -and -not $cfg.Compact)
+        $state.WantPing = (($ui.ContainsKey('ping') -or $state.WantNetq) -and -not $cfg.Compact)
+        $extra = @()
+        if ($ui.ContainsKey('cpu')) { $extra += 'freq' }
+        if ($ui.ContainsKey('cores')) { $extra += 'cores' }
+        if ($ui.ContainsKey('dio')) { $extra += 'io' }
+        if ($ui.ContainsKey('topcpu')) { $extra += 'topcpu' }
+        $state.WantExtra = $extra -join ','
+        $state.NeedProbe = ($cfg.Compact -or $state.WantPing -or $ui.ContainsKey('gpu') -or $ui.ContainsKey('cpu') -or $extra.Count -gt 0 -or ($cfg.AlertOn -and $cfg.Gpu -gt 0))
+        if ($state.NeedProbe) { Start-GpuProbe }
+        Show-Data $true
+        Try-Part 'deco' { Update-Deco }
+
+        $edge = [System.Windows.SystemParameters]::VirtualScreenLeft + [System.Windows.SystemParameters]::VirtualScreenWidth
+        if ($window.Left + $root.Width * $scale -gt $edge) { $window.Left = $edge - $root.Width * $scale }
+
+        # If all blocks do not fit on the screen, shrink the widget to fit
+        try {
+            $root.Measure((New-Object System.Windows.Size([double]::PositiveInfinity, [double]::PositiveInfinity)))
+            $room = [System.Windows.SystemParameters]::WorkArea.Height - 20
+            $need = $root.DesiredSize.Height
+            if ($need -gt $room -and $need -gt 0) {
+                $fit = [Math]::Max(0.5, $scale * $room / $need)
+                $root.LayoutTransform = New-Object System.Windows.Media.ScaleTransform($fit, $fit)
+            }
+            # the whole widget must stay inside the work area, also when it was dragged low
+            $workArea = [System.Windows.SystemParameters]::WorkArea
+            $height = [Math]::Min($need, $room)
+            if ($window.Top + $height -gt $workArea.Bottom) {
+                $window.Top = [Math]::Max($workArea.Top, $workArea.Bottom - $height)
+            }
+        } catch {}
+    }
+
+    # ----- Position -----
+    function Save-Position {
+        try {
+            if (-not (Test-Path -LiteralPath $configDir)) { [void](New-Item -ItemType Directory -Path $configDir) }
+            Set-Content -LiteralPath $positionFile -Value ('{0};{1}' -f [int]$window.Left, [int]$window.Top)
+        } catch {}
+    }
+
+    $area = [System.Windows.SystemParameters]::WorkArea
+    $window.Left = $area.Right - 270
+    $window.Top = $area.Top + 10
+
+    if (Test-Path -LiteralPath $positionFile) {
+        try {
+            $parts = ([string](Get-Content -LiteralPath $positionFile | Select-Object -First 1)).Split(';')
+            $x = [int]$parts[0]
+            $y = [int]$parts[1]
+            $minX = [System.Windows.SystemParameters]::VirtualScreenLeft
+            $minY = [System.Windows.SystemParameters]::VirtualScreenTop
+            $maxX = $minX + [System.Windows.SystemParameters]::VirtualScreenWidth - 60
+            $maxY = $minY + [System.Windows.SystemParameters]::VirtualScreenHeight - 60
+            if ($x -ge ($minX - 60) -and $x -le $maxX -and $y -ge ($minY - 10) -and $y -le $maxY) {
+                $window.Left = $x
+                $window.Top = $y
+            }
+        } catch {}
+    }
+
+    # ----- Right-click menu -----
+    $menu = New-Object System.Windows.Controls.ContextMenu
+
+    $itemEdit = New-Object System.Windows.Controls.MenuItem
+    $itemEdit.Header = 'Подробные настройки...'
+    $itemEdit.Add_Click({
+        if (Test-Path -LiteralPath $editorFile) { Start-Process -FilePath $editorFile -WindowStyle Minimized }
+        else { [void][System.Windows.MessageBox]::Show('Положите NeonEditor.bat в ту же папку, что и виджет.', 'Neon Monitor') }
+    })
+
+    $itemTop = New-Object System.Windows.Controls.MenuItem
+    $itemTop.Header = 'Поверх всех окон (выкл. = на рабочем столе)'
+    $itemTop.IsCheckable = $true
+    $itemTop.Add_Click({ Switch-Setting 'OnTop' })
+
+    $itemTheme = New-Object System.Windows.Controls.MenuItem
+    $itemTheme.Header = 'Тема'
+    $themeKeys = 'neon', 'matrix', 'sunset', 'ice'
+    $themeTitles = 'Неон', 'Матрица', 'Закат', 'Лёд'
+    for ($i = 0; $i -lt $themeKeys.Length; $i++) {
+        [void]$itemTheme.Items.Add((New-ChoiceItem $themeTitles[$i] $themeKeys[$i] 'Theme'))
+    }
+    $itemColor = New-Object System.Windows.Controls.MenuItem
+    $itemColor.Header = 'Свой цвет...'
+    $itemColor.Add_Click({
+        $dialog = New-Object System.Windows.Forms.ColorDialog
+        $dialog.FullOpen = $true
+        if ($dialog.ShowDialog() -eq 'OK') {
+            $picked = $dialog.Color
+            try {
+                $fresh = Read-Style
+                $fresh.Custom = ('#{0:X2}{1:X2}{2:X2}' -f $picked.R, $picked.G, $picked.B)
+                $fresh.Theme = 'custom'
+                Write-Style $fresh
+            } catch {}
+        }
+    })
+    [void]$itemTheme.Items.Add((New-Object System.Windows.Controls.Separator))
+    [void]$itemTheme.Items.Add($itemColor)
+
+    $itemSize = New-Object System.Windows.Controls.MenuItem
+    $itemSize.Header = 'Размер'
+    $sizeValues = '80', '100', '130', '160'
+    $sizeTitles = 'Маленький (80%)', 'Обычный (100%)', 'Крупный (130%)', 'Огромный (160%)'
+    for ($i = 0; $i -lt $sizeValues.Length; $i++) {
+        [void]$itemSize.Items.Add((New-ChoiceItem $sizeTitles[$i] $sizeValues[$i] 'Scale'))
+    }
+
+    $itemOpacity = New-Object System.Windows.Controls.MenuItem
+    $itemOpacity.Header = 'Прозрачность'
+    $opacityValues = '100', '90', '60', '35'
+    $opacityTitles = 'Сплошной', 'Плотный', 'Полупрозрачный', 'Почти прозрачный'
+    for ($i = 0; $i -lt $opacityValues.Length; $i++) {
+        [void]$itemOpacity.Items.Add((New-ChoiceItem $opacityTitles[$i] $opacityValues[$i] 'Opacity'))
+    }
+
+    $blockTitles = @{ cpu = 'Процессор (нагрузка, частота, температура)'; graph = 'График процессора'; cores = 'Нагрузка по потокам процессора'; ram = 'Оперативная память'; gpu = 'Видеокарта'
+                      disks = 'Диски'; diskio = 'Активность диска (чтение и запись)'; net = 'Сеть, трафик за день и IP'; ping = 'Пинг и потери пакетов'; netq = 'Качество связи (роутер, Wi-Fi, DNS, диагноз)'; dhealth = 'Здоровье дисков (S.M.A.R.T., температура, износ)'
+                      top = 'Топ программ по памяти'; topcpu = 'Топ программ по процессору'; info = 'О компьютере'; uptime = 'Время работы и батарея' }
+    $itemBlocks = New-Object System.Windows.Controls.MenuItem
+    $itemBlocks.Header = 'Что показывать'
+    foreach ($blockKey in $blockKeys) {
+        $entry = New-Object System.Windows.Controls.MenuItem
+        $entry.Header = $blockTitles[$blockKey]
+        $entry.Tag = $blockKey
+        $entry.IsCheckable = $true
+        $entry.Add_Click({ Switch-Block ([string]$args[0].Tag) })
+        [void]$itemBlocks.Items.Add($entry)
+    }
+
+    $itemDeco = New-Object System.Windows.Controls.MenuItem
+    $itemDeco.Header = 'Украшение рабочего стола'
+    $decoKeys = 'off', 'snow', 'leaves'
+    $decoTitles = 'Выключено', 'Снег', 'Листопад'
+    for ($i = 0; $i -lt $decoKeys.Length; $i++) {
+        [void]$itemDeco.Items.Add((New-ChoiceItem $decoTitles[$i] $decoKeys[$i] 'Deco'))
+    }
+    $itemDecoLevel = New-Object System.Windows.Controls.MenuItem
+    $itemDecoLevel.Header = 'Сколько'
+    $decoLevelValues = '1', '2', '3'
+    $decoLevelTitles = 'Немного', 'Обычно', 'Много'
+    for ($i = 0; $i -lt $decoLevelValues.Length; $i++) {
+        [void]$itemDecoLevel.Items.Add((New-ChoiceItem $decoLevelTitles[$i] $decoLevelValues[$i] 'DecoLevel'))
+    }
+    [void]$itemDeco.Items.Add((New-Object System.Windows.Controls.Separator))
+    [void]$itemDeco.Items.Add($itemDecoLevel)
+
+    $itemTitle = New-Object System.Windows.Controls.MenuItem
+    $itemTitle.Header = 'Изменить заголовок...'
+    $itemTitle.Add_Click({
+        $answer = ([string][Microsoft.VisualBasic.Interaction]::InputBox('Заголовок виджета (до 20 символов):', 'Neon Monitor', [string]$state.Style.Title)).Trim()
+        if ($answer) { Set-StyleValue 'Title' ($answer.Substring(0, [Math]::Min(20, $answer.Length))) }
+    })
+
+    $itemAuto = New-Object System.Windows.Controls.MenuItem
+    $itemAuto.Header = 'Запускать вместе с Windows'
+    $itemAuto.IsCheckable = $true
+    $itemAuto.Add_Click({
+        try {
+            if ($itemAuto.IsChecked) {
+                $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcutFile)
+                $shortcut.TargetPath = $env:NM_SELF
+                $shortcut.WorkingDirectory = $appDir
+                $shortcut.WindowStyle = 7
+                $shortcut.Save()
+            } elseif (Test-Path -LiteralPath $shortcutFile) {
+                Remove-Item -LiteralPath $shortcutFile
+            }
+        } catch {
+            [void][System.Windows.MessageBox]::Show('Не удалось изменить автозапуск: ' + $_.Exception.Message, 'Neon Monitor')
+        }
+    })
+
+    $itemCompact = New-Object System.Windows.Controls.MenuItem
+    $itemCompact.Header = 'Компактный режим (двойной щелчок)'
+    $itemCompact.IsCheckable = $true
+    $itemCompact.Add_Click({ Switch-Setting 'Compact' })
+
+    $itemAlerts = New-Object System.Windows.Controls.MenuItem
+    $itemAlerts.Header = 'Предупреждения'
+    $itemAlerts.IsCheckable = $true
+    $itemAlerts.Add_Click({ Switch-Setting 'AlertOn' })
+
+    $itemTimer = New-Object System.Windows.Controls.MenuItem
+    $itemTimer.Header = 'Таймер выключения'
+    $timerTitles = '15 минут', '30 минут', '1 час', '2 часа'
+    $timerMinutes = 15, 30, 60, 120
+    for ($i = 0; $i -lt $timerMinutes.Length; $i++) {
+        $choice = New-Object System.Windows.Controls.MenuItem
+        $choice.Header = $timerTitles[$i]
+        $choice.Tag = $timerMinutes[$i]
+        $choice.Add_Click({ Start-ShutdownTimer ([int]$args[0].Tag) })
+        [void]$itemTimer.Items.Add($choice)
+    }
+
+    $itemOwn = New-Object System.Windows.Controls.MenuItem
+    $itemOwn.Header = 'Своё время...'
+    $itemOwn.Add_Click({
+        $answer = [Microsoft.VisualBasic.Interaction]::InputBox('Через сколько минут выключить компьютер? (от 1 до 1440)', 'Таймер выключения', '45')
+        if ($answer -match '^\s*\d{1,4}\s*$') {
+            $value = [int]($answer.Trim())
+            if ($value -ge 1 -and $value -le 1440) { Start-ShutdownTimer $value }
+            else { [void][System.Windows.MessageBox]::Show('Допустимо от 1 до 1440 минут.', 'Таймер выключения') }
+        } elseif ($answer) {
+            [void][System.Windows.MessageBox]::Show('Введите число минут, например 45.', 'Таймер выключения')
+        }
+    })
+
+    $itemForce = New-Object System.Windows.Controls.MenuItem
+    $itemForce.Header = 'Принудительно закрывать программы'
+    $itemForce.IsCheckable = $true
+    $itemForce.ToolTip = 'Без этого Windows может остановиться и ждать, если в какой-то программе не сохранены данные. С этим пунктом несохранённые данные будут потеряны.'
+    $itemForce.Add_Click({ Switch-Setting 'ForceOff' })
+
+    $itemCancel = New-Object System.Windows.Controls.MenuItem
+    $itemCancel.Header = 'Отменить выключение'
+    $itemCancel.Add_Click({ Stop-ShutdownTimer })
+
+    [void]$itemTimer.Items.Add($itemOwn)
+    [void]$itemTimer.Items.Add((New-Object System.Windows.Controls.Separator))
+    [void]$itemTimer.Items.Add($itemForce)
+    [void]$itemTimer.Items.Add($itemCancel)
+
+    # Reminders
+    $itemRemind = New-Object System.Windows.Controls.MenuItem
+    $itemRemind.Header = 'Напоминания'
+    $remindList = @(
+        @('Через 5 минут', 5, 'Прошло 5 минут', 0),
+        @('Через 15 минут', 15, 'Прошло 15 минут', 0),
+        @('Через 30 минут', 30, 'Прошло полчаса', 0),
+        @('Через 1 час', 60, 'Прошёл час', 0),
+        '-',
+        @('Отдых для глаз каждые 20 минут', 20, 'Отведите взгляд от экрана на 20 секунд', 20),
+        @('Размяться каждый час', 60, 'Встаньте, разомнитесь, выпейте воды', 60)
+    )
+    foreach ($entry in $remindList) {
+        if ($entry -is [string]) {
+            [void]$itemRemind.Items.Add((New-Object System.Windows.Controls.Separator))
+        } else {
+            $choice = New-Object System.Windows.Controls.MenuItem
+            $choice.Header = $entry[0]
+            $choice.Tag = @($entry[1], $entry[2], $entry[3])
+            $choice.Add_Click({
+                try { Add-Reminder ([int]$args[0].Tag[0]) ([string]$args[0].Tag[1]) ([int]$args[0].Tag[2]) }
+                catch { Write-Log 'reminder' $_.Exception.Message 0 }
+            })
+            [void]$itemRemind.Items.Add($choice)
+        }
+    }
+    $itemRemindOwn = New-Object System.Windows.Controls.MenuItem
+    $itemRemindOwn.Header = 'Своё напоминание...'
+    $itemRemindOwn.Add_Click({
+        try {
+            $answer = [Microsoft.VisualBasic.Interaction]::InputBox('Через сколько минут напомнить? (от 1 до 1440)', 'Напоминание', '25')
+            if ($answer -match '^\s*\d{1,4}\s*$') {
+                $value = [int]($answer.Trim())
+                if ($value -ge 1 -and $value -le 1440) {
+                    $what = ([string][Microsoft.VisualBasic.Interaction]::InputBox('О чём напомнить?', 'Напоминание', 'Время вышло')).Trim()
+                    if ($what.Length -gt 60) { $what = $what.Substring(0, 60) }
+                    Add-Reminder $value $what 0
+                } else {
+                    [void][System.Windows.MessageBox]::Show('Допустимо от 1 до 1440 минут.', 'Напоминание')
+                }
+            } elseif ($answer) {
+                [void][System.Windows.MessageBox]::Show('Введите число минут, например 25.', 'Напоминание')
+            }
+        } catch { Write-Log 'reminder' $_.Exception.Message 0 }
+    })
+    $itemRemindCancel = New-Object System.Windows.Controls.MenuItem
+    $itemRemindCancel.Header = 'Отменить все напоминания'
+    $itemRemindCancel.Add_Click({
+        try { Clear-Reminders } catch { Write-Log 'reminder' $_.Exception.Message 0 }
+    })
+    [void]$itemRemind.Items.Add((New-Object System.Windows.Controls.Separator))
+    [void]$itemRemind.Items.Add($itemRemindOwn)
+    [void]$itemRemind.Items.Add($itemRemindCancel)
+
+    # Internet tools
+    function New-NetItem([string]$header, [string]$action) {
+        $item = New-Object System.Windows.Controls.MenuItem
+        $item.Header = $header
+        $item.Tag = $action
+        $item.Add_Click({
+            try {
+                if ($netLoaded) { Invoke-NetAction ([string]$args[0].Tag) }
+                else { [void][System.Windows.MessageBox]::Show('Модуль «Интернет» не загрузился. Подробности в журнале ошибок (меню → Быстрые действия).', 'Neon Monitor') }
+            } catch { Write-Log 'net-menu' $_.Exception.Message 0 }
+        })
+        return $item
+    }
+    $itemNet = New-Object System.Windows.Controls.MenuItem
+    $itemNet.Header = 'Интернет'
+    $netList = @(
+        @('Диагностика: где проблема', 'diag'),
+        @('Тест скорости', 'speed'),
+        '-',
+        @('Подобрать быстрый DNS...', 'dns'),
+        @('Вернуть DNS по умолчанию...', 'dnsreset'),
+        @('Очистить кэш DNS', 'flush'),
+        @('Сбросить сетевые настройки...', 'reset'),
+        '-',
+        @('Адрес файла для теста скорости...', 'speedurl'),
+        @('Монитор ресурсов (сеть)', 'resmon')
+    )
+    foreach ($entry in $netList) {
+        if ($entry -is [string]) { [void]$itemNet.Items.Add((New-Object System.Windows.Controls.Separator)) }
+        else { [void]$itemNet.Items.Add((New-NetItem $entry[0] $entry[1])) }
+    }
+
+    # PC checks
+    function New-PcItem([string]$header, [string]$action) {
+        $item = New-Object System.Windows.Controls.MenuItem
+        $item.Header = $header
+        $item.Tag = $action
+        $item.Add_Click({
+            try {
+                if ($pcLoaded) { Invoke-PcAction ([string]$args[0].Tag) }
+                else { [void][System.Windows.MessageBox]::Show('Модуль проверок ПК не загрузился. Подробности в журнале ошибок (меню, Быстрые действия, Журнал ошибок виджета).', 'Neon Monitor') }
+            } catch { Write-Log 'pc-menu' $_.Exception.Message 0 }
+        })
+        return $item
+    }
+    $itemPc = New-Object System.Windows.Controls.MenuItem
+    $itemPc.Header = 'Диагностика ПК'
+    [void]$itemPc.Items.Add((New-PcItem 'Почему тормозит ПК' 'pcdiag'))
+    [void]$itemPc.Items.Add((New-PcItem 'Здоровье дисков' 'disks'))
+    [void]$itemPc.Items.Add((New-PcItem 'Включить датчик температуры...' 'sensorinstall'))
+    [void]$itemPc.Items.Add((New-PcItem 'Датчик температуры процессора' 'sensor'))
+    [void]$itemPc.Items.Add((New-PcItem 'Убрать датчик температуры...' 'sensoroff'))
+    [void]$itemNet.Items.Insert(2, (New-PcItem 'Кто качает интернет' 'who'))
+    [void]$itemNet.Items.Insert(3, (New-PcItem 'Кто в моём Wi-Fi' 'wifi'))
+    $itemAdmin = New-Object System.Windows.Controls.MenuItem
+    $itemAdmin.Header = 'Права администратора'
+    $itemAdminState = New-Object System.Windows.Controls.MenuItem
+    $itemAdminState.Header = 'Сейчас: обычный режим'
+    $itemAdminState.IsEnabled = $false
+    $itemAdminOn = New-PcItem 'Дать права администратора навсегда...' 'adminon'
+    $itemAdminRun = New-PcItem 'Перезапустить с правами администратора' 'adminrun'
+    $itemAdminOff = New-PcItem 'Убрать права администратора...' 'adminoff'
+    [void]$itemAdmin.Items.Add($itemAdminState)
+    [void]$itemAdmin.Items.Add((New-Object System.Windows.Controls.Separator))
+    [void]$itemAdmin.Items.Add($itemAdminOn)
+    [void]$itemAdmin.Items.Add($itemAdminRun)
+    [void]$itemAdmin.Items.Add($itemAdminOff)
+
+    # Quick actions
+    function New-ActionItem([string]$header, [string]$action) {
+        $item = New-Object System.Windows.Controls.MenuItem
+        $item.Header = $header
+        $item.Tag = $action
+        $item.Add_Click({ Invoke-QuickAction ([string]$args[0].Tag) })
+        return $item
+    }
+    $itemActions = New-Object System.Windows.Controls.MenuItem
+    $itemActions.Header = 'Быстрые действия'
+    $actionList = @(
+        @('Диспетчер задач', 'taskmgr'),
+        @('Neon Tools: очистка и автозагрузка', 'tools'),
+        @('Параметры Windows', 'settings'),
+        @('Папка «Загрузки»', 'downloads'),
+        '-',
+        @('Заблокировать компьютер', 'lock'),
+        @('Спящий режим...', 'sleep'),
+        @('Перезагрузить...', 'restart'),
+        @('Выключить сейчас...', 'poweroff'),
+        '-',
+        @('Скопировать сведения о ПК', 'copy'),
+        @('Журнал ошибок виджета', 'log'),
+        @('Папка настроек виджета', 'folder')
+    )
+    foreach ($entry in $actionList) {
+        if ($entry -is [string]) { [void]$itemActions.Items.Add((New-Object System.Windows.Controls.Separator)) }
+        else { [void]$itemActions.Items.Add((New-ActionItem $entry[0] $entry[1])) }
+    }
+
+    $itemExit = New-Object System.Windows.Controls.MenuItem
+    $itemExit.Header = 'Закрыть'
+    $itemExit.Add_Click({ $window.Close() })
+
+    [void]$menu.Items.Add($itemTheme)
+    [void]$menu.Items.Add($itemSize)
+    [void]$menu.Items.Add($itemOpacity)
+    [void]$menu.Items.Add($itemBlocks)
+    [void]$menu.Items.Add($itemDeco)
+    [void]$menu.Items.Add($itemTitle)
+    [void]$menu.Items.Add((New-Object System.Windows.Controls.Separator))
+    [void]$menu.Items.Add($itemCompact)
+    [void]$menu.Items.Add($itemAlerts)
+    [void]$menu.Items.Add($itemTimer)
+    [void]$menu.Items.Add($itemRemind)
+    [void]$menu.Items.Add($itemNet)
+    [void]$menu.Items.Add($itemPc)
+    [void]$menu.Items.Add($itemAdmin)
+    [void]$menu.Items.Add($itemActions)
+    [void]$menu.Items.Add((New-Object System.Windows.Controls.Separator))
+    [void]$menu.Items.Add($itemTop)
+    [void]$menu.Items.Add($itemAuto)
+    [void]$menu.Items.Add($itemEdit)
+    [void]$menu.Items.Add((New-Object System.Windows.Controls.Separator))
+    [void]$menu.Items.Add($itemExit)
+    $menu.Add_Opened({
+        $itemTop.IsChecked = $window.Topmost
+        $itemAuto.IsChecked = Test-Path -LiteralPath $shortcutFile
+        $itemCompact.IsChecked = $state.Compact
+        $itemAlerts.IsChecked = $state.Cfg.AlertOn
+        $itemForce.IsChecked = ($state.Style.ForceOff -eq '1')
+        $itemCancel.IsEnabled = ($state.ShutdownAt -ne $null)
+        $itemRemindCancel.IsEnabled = ($state.Reminders.Count -gt 0 -or [bool]$state.AlarmText)
+        Mark-Choices $itemTheme ([string]$state.Style.Theme)
+        Mark-Choices $itemSize ([string]$state.Style.Scale)
+        Mark-Choices $itemOpacity ([string]$state.Style.Opacity)
+        Mark-Choices $itemDeco ([string]$state.Style.Deco)
+        Mark-Choices $itemDecoLevel ([string]$state.Style.DecoLevel)
+        $hiddenNow = @($state.Style.Hidden -split ',')
+        foreach ($entry in $itemBlocks.Items) { $entry.IsChecked = ($hiddenNow -notcontains [string]$entry.Tag) }
+        try { if ($pcLoaded) { Update-AdminMenu } } catch {}
+    })
+    $window.ContextMenu = $menu
+
+    # Drag with the left button; a double click switches the compact mode
+    $window.Add_MouseLeftButtonDown({
+        try {
+            if ($args[1].ClickCount -ge 2) { Switch-Setting 'Compact' }
+            else {
+                $window.DragMove()
+                Save-Position
+            }
+        } catch {}
+    })
+    $window.Add_Closing({ Save-Position; Save-Traffic; Stop-Deco; try { if ($pcLoaded) { Stop-SensorApp } } catch {} })
+    $reminder.Add_MouseLeftButtonDown({
+        try {
+            $click = $args[1]
+            if ($state.AlarmText) {
+                Clear-Alarm
+                Update-Reminders
+                $click.Handled = $true
+            }
+        } catch { Write-Log 'reminder' $_.Exception.Message 0 }
+    })
+    $window.Add_SourceInitialized({
+        try {
+            $state.Hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($window)).Handle
+            [NeonSys]::Prepare($state.Hwnd)
+        } catch {}
+    })
+    $window.Add_ContentRendered({ Place-OnDesktop })
+
+    # ----- Start -----
+    Write-Log 'start' ('PowerShell ' + $PSVersionTable.PSVersion + ', Windows ' + [Environment]::OSVersion.Version) 0
+    $state.Stamp = Get-Stamp
+    try { $state.Style = Read-Style } catch { $state.Style = Get-Defaults }
+    [void][NeonSys]::Cpu()
+    Start-Sleep -Milliseconds 250
+    Load-Traffic
+    Read-Sensors
+    Apply-Style
+    Restore-ShutdownTimer
+    Update-Countdown
+
+    $timer = New-Object System.Windows.Threading.DispatcherTimer
+    $timer.Interval = [TimeSpan]::FromSeconds(1)
+    $timer.Add_Tick({
+        Try-Part 'sensors' { Read-Sensors }
+        $state.Tick++
+        Try-Part 'probe-read' { Receive-GpuProbe }
+        Try-Part 'probe-start' { if ($state.Tick % 3 -eq 0 -and $state.NeedProbe) { Start-GpuProbe } }
+        Try-Part 'desktop' { Place-OnDesktop }
+        Try-Part 'alerts' { Update-Alerts }
+        Try-Part 'countdown' { Update-Countdown }
+        Try-Part 'traffic' { Update-Traffic }
+        Try-Part 'reminders' { Update-Reminders }
+        Try-Part 'netjob' { if ($netLoaded) { Update-NetJob } }
+        Try-Part 'pcjob' { if ($pcLoaded) { Update-PcJobs } }
+        Try-Part 'show' { Show-Data ($state.Tick % 5 -eq 0) }
+    })
+    $timer.Start()
+
+    # Picks up changes made in the editor
+    $watcher = New-Object System.Windows.Threading.DispatcherTimer
+    $watcher.Interval = [TimeSpan]::FromMilliseconds(300)
+    $watcher.Add_Tick({
+        try {
+            $stamp = Get-Stamp
+            if ($stamp -ne $state.Stamp) {
+                $state.Style = Read-Style
+                $state.Stamp = $stamp
+                Apply-Style
+            }
+        } catch { Write-Log 'style' $_.Exception.Message $_.InvocationInfo.ScriptLineNumber }
+    })
+    $watcher.Start()
+
+    [void]$window.ShowDialog()
+    $timer.Stop()
+    $watcher.Stop()
+}
+catch {
+    [void][System.Windows.MessageBox]::Show("Ошибка: " + $_.Exception.Message + "`n" + $_.InvocationInfo.PositionMessage, 'Neon Monitor')
+}
