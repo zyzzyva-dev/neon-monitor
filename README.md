@@ -8,6 +8,10 @@
 
 
 
+
+https://github.com/user-attachments/assets/a24efa89-672b-4368-82c0-4fc26167d318
+
+
 ![Развёрнутый виджет](docs/screenshots/widget.png)
 ![Компактный режим](docs/screenshots/compact.png)
 
