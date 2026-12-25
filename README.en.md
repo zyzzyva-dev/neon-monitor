@@ -7,7 +7,11 @@
 One file, `NeonMonitor.bat`. Double-click it and a widget with CPU, memory, GPU, disk and network readings appears on your desktop. It uses only what Windows already has (PowerShell 5.1 and WPF): no installer, no third-party libraries, no background services.
 
 > **Honest status.** Most of the code was written and checked without running Windows (static checks), plus hands-on testing by the author on a single PC (Windows 11, Ryzen 5 7500F, GeForce RTX 2060 Super). Other hardware may behave differently. If something breaks, please attach `error.log` (see [Reporting problems](#reporting-problems)). The interface is in Russian.
-https://github.com/user-attachments/assets/26d87d2c-347d-43a6-a3cc-4e9c9d734e3a
+
+
+https://github.com/user-attachments/assets/46b321e9-cc33-4d23-8f25-59ad77727f75
+
+
 <img width="211" height="860" alt="widget" src="https://github.com/user-attachments/assets/f03636a7-6d7d-4552-8cb1-939ccf5071e7" />
 <img width="285" height="41" alt="compact" src="https://github.com/user-attachments/assets/e6806bae-ad25-4791-8ef4-7e1610528e63" />
 ![Uploading widget.png…]()
